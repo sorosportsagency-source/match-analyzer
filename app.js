@@ -7,7 +7,7 @@ const fmtT = s => { s = Math.max(0, s || 0); const m = Math.floor(s / 60), x = M
 const fmtMin = ms => ms == null ? '—' : (ms / 60000 < 1 ? Math.round(ms / 1000) + ' s' : (ms / 60000).toFixed(1) + ' min');
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const ENGINE_VERSION = 'fie-1.0.0';
+const ENGINE_VERSION = 'v4-1.0.0';
 const LEARN_DEF = { contactMax: 0.55, minLevel: 'baja' }; let LEARN = Object.assign({}, LEARN_DEF);
 const TEAM_NONE = -1;
 
@@ -227,7 +227,7 @@ function applyBlock(A, m) {
   for (const tr of m.closed) mergeTrack(A, tr);
   for (const tr of m.active) mergeTrack(A, tr);
   for (const [tid, reads] of (m.late || [])) { const t = A.tracks.get(tid); if (t) for (const r of reads) t.reads.push(r); }
-  A.skipped.push(...m.skipped); A.reduced = m.reduced || A.reduced; A.tDone = m.tEnd; A.tracker = m.tracker; A.si = m.si; A.timing = m.timing; A.elapsed = m.elapsed; A.blocks++;
+  bump(A); A.skipped.push(...m.skipped); A.reduced = m.reduced || A.reduced; A.tDone = m.tEnd; A.tracker = m.tracker; A.si = m.si; A.timing = m.timing; A.elapsed = m.elapsed; A.blocks++;
 }
 async function persistBlock(A, m) {
   await DB.put('blocks', { k: A.k + '|' + String(A.blocks).padStart(5, '0'), m });
@@ -246,212 +246,81 @@ async function loadAnalysis(fp) {
   A.roiExtra = rec.roiExtra || [];
   S.analysis.set(fp, A); return A;
 }
-function applyRoiExtra(A, r) { const s = A.samples.get(r.si); if (!s) return; s[5] = s[5].concat(r.balls); s[6] = s[6].concat(r.rois); }
+function applyRoiExtra(A, r) { const s = A.samples.get(r.si); if (!s) return; bump(A); s[5] = s[5].concat(r.balls); s[6] = s[6].concat(r.rois); }
 
-/* ================= Identidad: enlace de tracklets por jugador ================= */
-function consensus(reads) {
-  const c = {}; let tot = 0; for (const [n, cf] of reads || []) { if (!n || cf < 50) continue; c[n] = (c[n] || 0) + 1; tot++; }
-  let best = null, bc = 0; for (const k in c) if (c[k] > bc) { bc = c[k]; best = k; }
-  return { num: bc >= 2 && bc / tot >= 0.6 ? best : null, count: bc, total: tot, top: best };
-}
-// Evidencias de dorsal en una pista: lecturas completas, parciales (una cifra del dorsal) y contradictorias
-function dorsalEvidence(reads, D) {
-  let full = 0, partial = 0, conflict = 0, strong = 0; const two = D.length === 2;
-  for (const [n, cf] of reads || []) {
-    if (!n || cf < 50) continue;
-    if (n === D) { full++; if (cf >= (two ? 70 : 80)) strong++; }
-    else if (two && n.length === 1 && D.includes(n)) partial++;
-    else if (n.length === 2 || !two) conflict++;
-  }
-  let state = null;
-  if (!two) { if (full >= 3 && conflict === 0) state = 'confirmed'; else if ((full >= 2 || strong >= 1 && full >= 1) && conflict === 0) state = 'probable'; }
-  else if ((full >= 2 && full >= 2 * conflict) || (full >= 1 && partial >= 2 && conflict === 0)) state = 'confirmed';
-  else if (strong >= 1 && conflict === 0) state = 'probable';
-  return { full, partial, conflict, state };
-}
+/* ================= V4 · Identidad y contactos (núcleo en v4core.js) ================= */
+// Revisión de los datos de análisis: cualquier cambio (bloques, regiones, verificación) la incrementa e invalida las cachés,
+// aunque el número de muestras y trayectorias no cambie.
+function bump(A) { A.rev = (A.rev || 0) + 1; }
 function hsim(a, b) { if (!a || !b) return 0.5; let s = 0; for (let i = 0; i < a.length; i++) s += Math.min(a[i], b[i]); return s; }
 function boxAt(tr, si) { for (let i = tr.boxes.length - 1; i >= 0; i--) if (tr.boxes[i][0] === si) return tr.boxes[i]; return null; }
-function link(A, pl) {
-  const tracks = [...A.tracks.values()].filter(t => t.boxes.length >= 2);
-  const team = pl.team; const dorsal = String(pl.dorsal || '');
-  const excl = new Set(pl.exclude || []);
-  const info = new Map();
-  for (const t of tracks) info.set(t.id, consensus(t.reads));
-  const inWin = t => (pl.tIn == null || t.t1 >= pl.tIn - 5) && (pl.tOut == null || t.t0 <= pl.tOut + 5);
-  const teamOK = t => (team == null || team === '' || t.team === +team) && inWin(t);
-  // Anclas: dorsal confirmado por consenso multifotograma, o selección manual
-  const anchors = new Map();
-  const win = new Map(); const tOf = si => { const sm = A.samples.get(si); return sm ? sm[1] : null; };
-  for (const t of tracks) {
-    if (excl.has(t.id) || !teamOK(t) || !dorsal) continue;
-    const ev = dorsalEvidence(t.reads, dorsal);
-    if (ev.state) { anchors.set(t.id, ev.state); continue; }
-    // Pista con lecturas mezcladas (dos jugadores juntos o cambio de identidad): ancla solo el tramo alrededor de las lecturas de este dorsal
-    const mine = (t.reads || []).filter(r => r[0] === dorsal && r[1] >= 50).map(r => tOf(r[2])).filter(x => x != null);
-    const other = (t.reads || []).filter(r => r[0] && r[0] !== dorsal && r[1] >= 50 && !(dorsal.length === 2 && r[0].length === 1 && dorsal.includes(r[0]))).map(r => tOf(r[2])).filter(x => x != null);
-    if (!mine.length) continue;
-    const a = Math.min(...mine) - 2, b = Math.max(...mine) + 2;
-    if (other.some(x => x >= a - 1 && x <= b + 1)) continue;
-    const sub = dorsalEvidence((t.reads || []).filter(r => { const x = tOf(r[2]); return x != null && x >= a && x <= b; }), dorsal);
-    if (sub.state) { anchors.set(t.id, 'probable'); win.set(t.id, [a, b]); }
-  }
-  for (const a of pl.manual || []) { if (A.tracks.has(a.tid) && !excl.has(a.tid)) anchors.set(a.tid, 'confirmed'); }
-  const confirmedAnchors = [...anchors.values()].filter(v => v === 'confirmed').length;
-  const conflict = t => dorsalEvidence(t.reads, dorsal).conflict >= 2;
-  const chosen = [...anchors.keys()].map(id => A.tracks.get(id)).sort((a, b) => a.t0 - b.t0);
-  // eliminar anclas solapadas en el tiempo (dos pistas no pueden ser el mismo jugador a la vez)
-  const span = t => win.get(t.id) || [t.t0, t.t1];
-  const final = []; for (const t of chosen) { const ov = final.find(f => span(t)[0] < span(f)[1] - 0.1 && span(t)[1] > span(f)[0] + 0.1); if (!ov) final.push(t); else if ((info.get(t.id).count || 0) > (info.get(ov.id).count || 0)) final[final.indexOf(ov)] = t; }
-  const res = new Map(final.map(t => [t.id, anchors.get(t.id)]));
-  if (!final.length) return { segs: res, anchors: 0, confirmed: 0, feat: null, win };
-  const feat = new Array(20).fill(0); let fw = 0; for (const t of final) if (t.hist) { const w = t.boxes.length; for (let i = 0; i < 20; i++) feat[i] += t.hist[i] * w; fw += w; } if (fw) for (let i = 0; i < 20; i++) feat[i] /= fw;
-  const used = () => [...res.keys()].map(id => A.tracks.get(id));
-  const free = (t) => !res.has(t.id) && !excl.has(t.id) && teamOK(t) && !conflict(t) && !used().some(u => t.t0 < u.t1 - 0.1 && t.t1 > u.t0 + 0.1);
-  const lastBox = t => t.boxes.filter(b => b[5]).slice(-1)[0] || t.boxes[t.boxes.length - 1];
-  const firstBox = t => t.boxes.find(b => b[5]) || t.boxes[0];
-  // Encadenar hacia delante y hacia atrás desde cada tramo conocido (evidencias: apariencia, continuidad temporal, posición)
-  const grow = (dir) => {
-    let changed = true, guard = 0;
-    while (changed && guard++ < 2000) {
-      changed = false;
-      for (const cur of used()) { if (win.has(cur.id)) continue;
-        const edgeT = dir > 0 ? cur.t1 : cur.t0; const eb = dir > 0 ? lastBox(cur) : firstBox(cur);
-        let best = null;
-        for (const t of tracks) {
-          if (!free(t)) continue;
-          const gap = dir > 0 ? t.t0 - edgeT : edgeT - t.t1; if (gap < -0.15 || gap > 8) continue;
-          const tb = dir > 0 ? firstBox(t) : lastBox(t);
-          // desplazamiento de cámara acumulado entre el final de un tramo y el inicio del otro
-          let cx = 0, cy = 0; const s0 = Math.min(eb[0], tb[0]), s1 = Math.max(eb[0], tb[0]); for (let k = s0 + 1; k <= s1; k++) { const sm = A.samples.get(k); if (sm && sm[8] != null) { cx += sm[8]; cy += sm[9]; } }
-          if (dir < 0) { cx = -cx; cy = -cy; }
-          const ex = eb[1] + eb[3] / 2 + cx, ey = eb[2] + eb[4] + cy;
-          const dist = Math.hypot((tb[1] + tb[3] / 2) - ex, (tb[2] + tb[4]) - ey) / Math.max(eb[4], tb[4]);
-          const sim = hsim(t.hist, feat);
-          const ev = dorsalEvidence(t.reads, dorsal); const partial = dorsal.length === 2 && (t.reads || []).some(r => r[0] && r[0].length === 1 && dorsal.includes(r[0]) && r[1] >= 60);
-          if (ev.conflict >= 1 && !ev.full) continue; // tiene lecturas de otro dorsal
-          if (sim < 0.6 || dist > 1.5 + 2.5 * gap) continue;
-          const score = sim * 2 - dist * 0.15 - gap * 0.12 + (ev.full ? 0.8 : 0) + (partial ? 0.3 : 0);
-          if (!best || score > best.score) best = { t, score };
-        }
-        if (best && best.score > 0.9) { res.set(best.t.id, 'probable'); changed = true; }
-      }
-    }
-  };
-  grow(1); grow(-1);
-  return { segs: res, anchors: final.length, confirmed: final.filter(t => anchors.get(t.id) === 'confirmed').length, feat, win };
+function sampleOrder(A) {
+  if (A._ord && A._ordRev === A.rev) return A._ord;
+  const ord = [...A.samples.values()].sort((x, y) => x[0] - y[0]).map(s => ({ si: s[0], t: s[1], active: s[2], cand: s[5] || [], cam: [s[8] || 0, s[9] || 0], scene: s[10] || (s[2] ? 1 : 4) }));
+  const pref = new Map(); let cx = 0, cy = 0; for (const o of ord) { cx += o.cam[0]; cy += o.cam[1]; pref.set(o.si, [cx, cy]); }
+  A._ord = ord; A._camPref = pref; A._ordRev = A.rev; return ord;
 }
-// Línea temporal del jugador: por muestra -> caja, observada/estimada, estado de identidad
+function camShift(A, siA, siB) { sampleOrder(A); const p = A._camPref; const a = p.get(siA) || [0, 0], b = p.get(siB) || [0, 0]; return [b[0] - a[0], b[1] - a[1]]; }
+function sampleIndex(A) {
+  if (A._idx && A._idxRev === A.rev) return A._idx;
+  const idx = new Map(); for (const t of A.tracks.values()) for (const b of t.boxes) { if (!b[5]) continue; let a = idx.get(b[0]); if (!a) idx.set(b[0], a = []); a.push([t.id, b[1], b[2], b[3], b[4], b[6] || 0]); }
+  A._idx = idx; A._idxRev = A.rev; return idx;
+}
+function ballTrack(A) {
+  if (A._ball && A._ballRev === A.rev) return A._ball;
+  const ord = sampleOrder(A).filter(o => o.scene === 1 || o.scene === 2);
+  A._ball = V4.buildBall(ord, A.meta.height); A._ballRev = A.rev; return A._ball;
+}
+function fragments(A) {
+  if (A._frags && A._fragsRev === A.rev) return A._frags;
+  const tOf = si => { const s = A.samples.get(si); return s ? s[1] : null; };
+  const out = [];
+  for (const t of A.tracks.values()) {
+    const ob = t.boxes.filter(b => b[5]); if (ob.length < 2) continue;
+    const f0 = ob[0], f1 = ob[ob.length - 1];
+    out.push({ id: t.id, team: t.team, t0: t.t0, t1: t.t1, hist: t.hist, crowdEnd: !!t.crowdEnd, crowdStart: !!t.crowdStart,
+      first: { x: f0[1] + f0[3] / 2, y: f0[2] + f0[4], h: f0[4], si: f0[0] }, last: { x: f1[1] + f1[3] / 2, y: f1[2] + f1[4], h: f1[4], si: f1[0] },
+      reads: (t.reads || []).map(r => [r[0], r[1], tOf(r[2])]).filter(r => r[2] != null) });
+  }
+  A._frags = out; A._fragsRev = A.rev; return out;
+}
+// Asociación global de fragmentos por jugador (sustituye al crecimiento voraz anterior)
+function link(A, pl) {
+  const D = String(pl.dorsal || '');
+  const frags = fragments(A).map(f => Object.assign({}, f, { ev: V4.dorsalEvidence(f.reads, D) }));
+  const L = V4.linkGlobal(frags, { dorsal: D, team: pl.team === '' || pl.team == null ? null : +pl.team, camShift: (a, b) => camShift(A, a, b), exclude: pl.exclude || [], manual: (pl.manual || []).map(m => m.tid), tIn: pl.tIn, tOut: pl.tOut });
+  const segs = new Map(); for (const [id, v] of L.segs) segs.set(id, v.state);
+  return { segs, info: L.segs, anchors: L.anchors, confirmed: L.confirmed, candidates: L.candidates || [], win: new Map() };
+}
 function timeline(A, L) {
   const tl = new Map();
-  for (const [tid, state] of L.segs) { const t = A.tracks.get(tid); const w = L.win && L.win.get(tid); for (const b of t.boxes) { if (w) { const sm = A.samples.get(b[0]); if (!sm || sm[1] < w[0] || sm[1] > w[1]) continue; } tl.set(b[0], { box: [b[1], b[2], b[3], b[4]], obs: !!b[5], state, tid }); } }
+  for (const [tid, state] of L.segs) { const t = A.tracks.get(tid); if (!t) continue; for (const b of t.boxes) tl.set(b[0], { box: [b[1], b[2], b[3], b[4]], obs: !!b[5], state, tid, crowded: !!b[6] }); }
   return tl;
 }
-// Índice por muestra de todas las cajas observadas (para detectar disputas)
-function sampleIndex(A) {
-  if (A._idx && A._idxN === A.tracks.size + ':' + A.samples.size) return A._idx;
-  const idx = new Map(); for (const t of A.tracks.values()) for (const b of t.boxes) { if (!b[5]) continue; let a = idx.get(b[0]); if (!a) idx.set(b[0], a = []); a.push([t.id, b[1], b[2], b[3], b[4]]); }
-  A._idx = idx; A._idxN = A.tracks.size + ':' + A.samples.size; return idx;
+// Contactos del jugador: candidatos → trayectoria → evidencias → atribución competitiva → identidad → decisión
+function detectEvents(A, pl) {
+  const L = link(A, pl); const tl = timeline(A, L); const ord = sampleOrder(A).filter(o => o.scene === 1 || o.scene === 2);
+  const idx = sampleIndex(A); const players = new Map(); for (const o of ord) players.set(o.si, idx.get(o.si) || []);
+  const crowdIdx = new Map(); for (const [tid] of L.segs) { const t = A.tracks.get(tid); crowdIdx.set(tid, t.boxes.filter(b => b[6]).map(b => { const s = A.samples.get(b[0]); return s ? s[1] : -99; })); }
+  const inWin = t => (pl.tIn == null || t >= pl.tIn) && (pl.tOut == null || t <= pl.tOut);
+  const R = V4.analyzeContacts({ order: ord, ball: ballTrack(A), players, H: A.meta.height,
+    teamOf: tid => (A.tracks.get(tid) || {}).team, segOf: (tid, t) => (L.segs.has(tid) && inWin(t) ? { state: L.segs.get(tid) } : null),
+    crowdedNear: (tid, t) => (crowdIdx.get(tid) || []).some(x => Math.abs(x - t) <= 1), targetTeam: +pl.team, dense: key => (A.dense && A.dense[key]) || null });
+  for (const e of R.events) { e.key = pl.id + '@' + e.key; e.level = e.status === 'CONFIRMADO' ? 'alta' : 'media'; e.n = e.evidence.n; e.ball = e.evidence.level; e.amb = e.ranking && e.ranking.length > 1 ? 1 : 0;
+    e.tag = 'neutra'; e.result = e.status === 'CONFIRMADO' ? 'Identidad, contacto, atribución y trayectoria verificados' : 'Pendiente de revisión: ' + e.reasons.join(', '); }
+  return { L, tl, events: R.events, discarded: R.discarded, otherTouches: R.otherTouches, candidates: R.candidates };
 }
-
-/* ================= Detección de intervenciones ================= */
-function validBalls(A, si) {
-  const s = A.samples.get(si); if (!s) return [];
-  const prev = A.samples.get(si - 1), next = A.samples.get(si + 1);
-  return s[5].filter(b => {
-    if (b[3] >= 0.25) return true;
-    if (b[3] < 0.15) return false;
-    const near = x => x && x[5].some(c => c[3] >= 0.15 && Math.hypot(c[0] - b[0], c[1] - b[1]) < 120);
-    return near(prev) || near(next);
-  });
-}
-function detectEvents(A, pl, upto) {
-  const L = link(A, pl); const tl = timeline(A, L); const idx = sampleIndex(A); const contacts = [];
-  for (const [si, p] of tl) {
-    if (!p.obs) continue; // una posición estimada no prueba una intervención
-    if (pl.tIn != null || pl.tOut != null) { const st0 = A.samples.get(si); if (st0 && ((pl.tIn != null && st0[1] < pl.tIn) || (pl.tOut != null && st0[1] > pl.tOut))) continue; }
-    const s = A.samples.get(si); if (!s || !s[2]) continue; if (upto != null && s[1] > upto) continue;
-    const [x, y, w, h] = p.box; const fx = x + w / 2, fy = y + h;
-    for (const b of validBalls(A, si)) {
-      const dFeet = Math.hypot(b[0] - fx, (b[1] - fy) * 1.3) / h;
-      const inBody = LEARN.contactMax >= 0.5 && b[0] > x - 0.15 * w && b[0] < x + w * 1.15 && b[1] > y - 0.1 * h && b[1] < y + h;
-      if (dFeet > LEARN.contactMax && !inBody) continue;
-      let amb = false; for (const o of idx.get(si) || []) { if (o[0] === p.tid) continue; const od = Math.hypot(b[0] - (o[1] + o[3] / 2), (b[1] - (o[2] + o[4])) * 1.3) / o[4]; if (od < Math.min(dFeet, 0.55) + 0.05) amb = true; }
-      contacts.push({ si, t: s[1], score: b[3], src: b[4], d: Math.round(Math.min(dFeet, 1) * 100) / 100, body: dFeet > 0.55, amb, state: p.state, tid: p.tid });
-    }
-  }
-  contacts.sort((a, b) => a.t - b.t);
-  const evs = [];
-  for (const c of contacts) {
-    const e = evs[evs.length - 1];
-    if (e && c.t - e.tEnd <= 1.5) { e.tEnd = c.t; e.contacts.push(c); }
-    else evs.push({ t: c.t, tEnd: c.t, contacts: [c] });
-  }
-  for (const e of evs) {
-    const n = new Set(e.contacts.map(c => c.si)).size, maxS = Math.max(...e.contacts.map(c => c.score));
-    const conf = e.contacts.some(c => c.state === 'confirmed') ? 'confirmed' : 'probable';
-    const amb = e.contacts.filter(c => c.amb).length / e.contacts.length; const body = e.contacts.every(c => c.body);
-    e.n = n; e.ball = Math.round(maxS * 100) / 100; e.identity = conf; e.amb = Math.round(amb * 100) / 100;
-    e.type = amb > 0.5 ? 'Disputa con balón (posible duelo)' : body ? 'Contacto con balón (cuerpo/cabeza, posible)' : 'Intervención con balón';
-    e.level = (n >= 2 && conf === 'confirmed' && amb < 0.5 && maxS >= 0.35) ? 'alta' : ((n >= 2 || maxS >= 0.4) ? 'media' : 'baja');
-    e.review = e.level === 'alta' ? 'automática' : 'pendiente de revisión';
-    e.key = pl.id + '@' + Math.round(e.t * 10);
-  }
-  classifyEvents(A, pl, L, evs);
-  return { L, tl, events: evs };
-}
-/* ================= Clasificación por posesión del balón =================
-   Para cada intervención se observa quién controla el balón antes y después (jugador observado más cercano al balón).
-   Son resultados observables con interpretación posible: siempre quedan pendientes de revisión salvo confirmación manual. */
-function possession(A) {
-  const key = A.samples.size + ':' + A.tracks.size; if (A._poss && A._possK === key) return A._poss;
-  const idx = sampleIndex(A); const poss = [];
-  const sis = [...A.samples.keys()].sort((a, b) => a - b);
-  for (const si of sis) {
-    const s = A.samples.get(si); if (!s[2]) continue; const balls = validBalls(A, si); if (!balls.length) continue;
-    const b = balls.sort((x, y) => y[3] - x[3])[0]; let best = null;
-    for (const o of idx.get(si) || []) { const d = Math.hypot(b[0] - (o[1] + o[3] / 2), (b[1] - (o[2] + o[4])) * 1.3) / o[4]; if (d < 0.6 && (!best || d < best.d)) best = { tid: o[0], d }; }
-    poss.push({ si, t: s[1], tid: best ? best.tid : null, team: best ? A.tracks.get(best.tid).team : null, bx: b[0], by: b[1] });
-  }
-  A._poss = poss; A._possK = key; return poss;
-}
-const POS_GROUP = { 'Portero': 'gk', 'Central': 'def', 'Lateral / carrilero': 'def', 'Mediocentro': 'mid', 'Mediapunta': 'att', 'Extremo': 'att', 'Delantero': 'att' };
-function classifyEvents(A, pl, L, evs) {
-  if (!evs.length) return; const poss = possession(A); const mine = new Set(L.segs.keys()); const team = +pl.team; const grp = POS_GROUP[pl.position] || null;
-  for (const e of evs) {
-    if (e.type.startsWith('Disputa')) { e.tag = 'neutra'; e.result = 'Duelo: resultado sin determinar'; }
-    const after = poss.filter(p => p.t > e.tEnd + 0.05 && p.t <= e.tEnd + 4);
-    const before = poss.filter(p => p.t < e.t - 0.05 && p.t >= e.t - 3);
-    const nextOther = after.find(p => p.tid != null && !mine.has(p.tid));
-    const prevOther = before.slice().reverse().find(p => p.tid != null && !mine.has(p.tid));
-    const h = (e.contacts[0] && A.tracks.get(e.contacts[0].tid)) ? (boxAt(A.tracks.get(e.contacts[0].tid), e.contacts[0].si) || [0, 0, 0, 0, 80])[4] : 80;
-    const c0 = e.contacts[0], cN = e.contacts[e.contacts.length - 1];
-    let moved = 0; if (after.length) { const lastC = poss.find(p => p.si === cN.si) || after[0]; const fut = after.filter(p => p.t <= e.tEnd + 1.2); if (fut.length) moved = Math.max(...fut.map(p => Math.hypot(p.bx - lastC.bx, p.by - lastC.by))) / h; }
-    let type = null, tag = 'neutra', result = '';
-    if (nextOther && nextOther.team === team) { type = 'Pase completado (posible)'; tag = 'positiva'; result = 'El balón llega a un compañero'; }
-    else if (nextOther && nextOther.team != null && nextOther.team !== team && nextOther.team >= 0) { type = 'Pérdida o pase no completado (posible)'; tag = 'a revisar'; result = 'El balón pasa al rival (no implica error individual)'; }
-    else if (!nextOther && moved > 3) { type = grp === 'att' ? 'Golpeo largo: remate o pase largo (posible)' : grp === 'def' || grp === 'gk' ? 'Golpeo largo: despeje o pase largo (posible)' : 'Golpeo largo (posible)'; result = 'El balón sale lejos sin receptor visible'; }
-    else if (cN.t - c0.t >= 1.2) { type = 'Conducción (posible)'; tag = 'positiva'; result = 'Mantiene el balón ' + (cN.t - c0.t).toFixed(1) + ' s'; }
-    if (prevOther && prevOther.team != null && prevOther.team >= 0 && prevOther.team !== team && !e.type.startsWith('Disputa')) { e.recovery = true; if (!type || type.startsWith('Conducción')) { type = 'Recuperación o intercepción (posible)'; tag = 'positiva'; result = 'Venía del rival'; } else result += ' · venía del rival (recuperación)'; }
-    if (e.type.startsWith('Disputa') && prevOther && prevOther.team !== team && nextOther && nextOther.team === team) { type = 'Duelo ganado (posible)'; tag = 'positiva'; result = 'Balón del rival a su equipo'; }
-    if (e.type.startsWith('Disputa') && prevOther && prevOther.team === team && nextOther && nextOther.team != null && nextOther.team !== team) { type = 'Duelo perdido (posible)'; tag = 'a revisar'; result = 'Balón de su equipo al rival'; }
-    if (grp === 'gk') { type = 'Intervención del portero' + (type ? ': ' + type.toLowerCase() : ' (parada, blocaje, salida o distribución; posible)'); }
-    if (type) { e.type = type; e.tag = tag; e.result = result; } else { e.tag = e.tag || 'neutra'; e.result = e.result || ''; }
-  }
-}
-function clipsFromEvents(A, pl, evs, job) {
-  const d = A.meta.duration, out = [];
-  for (const e of evs) {
-    if (LEARN.minLevel === 'media' && e.level === 'baja') continue; // ajuste aprendido de tus correcciones (reversible en Sistema)
-    const a = Math.max(A.meta.t0 || 0, e.t - 10), b = Math.min(d, e.tEnd + 10);
-    const last = out[out.length - 1];
-    if (last && a <= last.end) { last.end = Math.max(last.end, b); last.events.push(e); }
-    else out.push({ start: a, end: b, events: [e] });
-  }
-  return out.map(c => {
-    const lv = c.events.some(e => e.level === 'alta') ? 'alta' : c.events.some(e => e.level === 'media') ? 'media' : 'baja';
-    const sig = c.events.map(e => e.key + ':' + e.type).join(',');
-    return { k: job.k + '|' + pl.id + '|' + Math.round(c.start * 10), jobId: job.k, fp: job.fp, playerId: pl.id, start: c.start, end: c.end, events: c.events.map(e => ({ t: e.t, tEnd: e.tEnd, type: e.type, tag: e.tag, result: e.result, level: e.level, n: e.n, ball: e.ball, identity: e.identity, amb: e.amb, evidence: e.contacts.slice(0, 6).map(x => [x.t, x.score, x.d, x.src ? 'resolución original' : 'global']) })),
-      type: c.events[0].type, level: lv, sig, review: lv === 'alta' ? 'auto' : 'pending' };
+// Clips: uno por secuencia futbolística (misma posesión), nunca por simple solape de márgenes; confirmados y dudosos por separado
+function clipsFromEvents(A, pl, evs, job, otherTouches) {
+  const d = A.meta.duration; const seqs = V4.groupSequences(evs, otherTouches || [], 3);
+  return seqs.map(q => {
+    const start = Math.max(A.meta.t0 || 0, q.tStart - 10), end = Math.min(d, q.tEnd + 10);
+    const ident = q.events.every(e => e.identity === 'confirmada') ? 'confirmada' : 'probable';
+    const c = { k: job.k + '|' + pl.id + '|' + q.events[0].key.split('@')[1], jobId: job.k, fp: job.fp, playerId: pl.id, start, end, vstatus: q.status, identity: ident,
+      events: q.events.map(e => ({ key: e.key, t: e.t, tEnd: e.tEnd, type: e.type, status: e.status, level: e.level, tag: e.tag, result: e.result, reasons: e.reasons, identity: e.identity, tid: e.tid, zone: e.zone, dense: e.dense,
+        n: e.n, ball: e.ball, amb: e.amb, evidence: [[e.t, e.evidence.level, e.evidence.d, e.dense ? 'segunda pasada' : 'primera pasada']], detail: e.evidence, ranking: e.ranking })),
+      type: q.events.length > 1 ? 'Secuencia: ' + q.events.map(e => e.type).join(' → ') : q.events[0].type, level: q.status === 'CONFIRMADO' ? 'alta' : 'media', provisional: false, review: q.status === 'CONFIRMADO' ? 'auto' : 'pending' };
+    c.sig = V4.clipSignature(Object.assign({}, c, { status: q.status })); return c;
   });
 }
 
@@ -492,7 +361,14 @@ async function exportClip(job, clip) {
   const check = await verifyMp4(out, iE - iS, meta);
   // Corte exacto sin recodificar: lista de edición MP4 que indica a los reproductores dónde empezar y acabar
   let exact = false; const s0 = Math.max(clip.start, dataStart), e0 = Math.min(clip.end, dataEnd);
-  if (check.ok && clip.exact !== false && e0 > s0) { try { out = addEditLists(out, s0 - base, e0 - s0); exact = true; } catch (x) { logLine('Lista de edición no aplicada: ' + x.message); } }
+  if (check.ok && clip.exact !== false && e0 > s0) {
+    try {
+      const ed = addEditLists(out, s0 - base, e0 - s0);
+      // V4: verificar también el archivo DEFINITIVO tras insertar la lista de edición; si falla se entrega la versión sin lista (verificada)
+      const c2 = await verifyMp4(ed, iE - iS, meta);
+      if (c2.ok) { out = ed; exact = true; check.edit = 'ok'; } else { check.edit = 'rechazada: ' + c2.why; logLine('Lista de edición descartada tras verificar el archivo final: ' + c2.why); }
+    } catch (x) { check.edit = 'no aplicada'; logLine('Lista de edición no aplicada: ' + x.message); }
+  }
   const blob = new Blob([out], { type: 'video/mp4' });
   return { blob, realStart: exact ? s0 : dataStart, realEnd: exact ? e0 : dataEnd, dataStart, dataEnd, base, exact, frames: iE - iS, audio: aIdx.length > 0, audioDropped: !!(T.A && !aIdx.length), check };
 }
@@ -621,60 +497,73 @@ async function processJob(job) {
       if (m.type === 'progress') renderLive(job, A, m, wall);
       if (m.type === 'block') {
         applyBlock(A, m); if (m.final) A.done = true; await persistBlock(A, m);
-        // Exportación progresiva: clips cuyo contexto posterior ya está analizado
-        const hints = [];
-        for (const pl of players) { const r = detectEvents(A, pl, A.tDone - 12); for (const id of r.L.segs.keys()) hints.push(id); queueClips(job, A, pl, r.events, A.tDone - 12, exportState, true); }
+        // Sin exportaciones definitivas antes de resolver la identidad: durante la primera pasada solo se actualiza la guía de regiones
+        const hints = []; for (const pl of players) { const L = link(A, pl); for (const id of L.segs.keys()) hints.push(id); }
         worker().postMessage({ cmd: 'hints', ids: hints });
-        renderTimeline(job, A); pumpExport(job, exportState);
+        renderTimeline(job, A);
       }
     });
     job.times.analysis = performance.now() - wall;
   }
   if (S.pauseQ && !A.done) { job.status = 'paused'; await saveJob(job); return; }
-  // --- Pasada B: regiones a resolución original donde falten para estos jugadores ---
-  const items = new Map();
+  // --- Segunda pasada temporal: verificar cada candidato de contacto con fotogramas nuevos a mayor frecuencia ---
+  A.dense = A.dense || {}; const items = []; const seen = new Set();
   for (const pl of players) {
-    const L = link(A, pl); const tl = timeline(A, L);
-    for (const [si, p] of tl) {
-      if (!p.obs) continue; const s = A.samples.get(si); if (!s || !s[2] || s[7]) continue;
-      const fx = p.box[0] + p.box[2] / 2, fy = p.box[1] + p.box[3] * 0.85;
-      if (s[6].some(r => fx > r[0] && fx < r[0] + r[2] && fy > r[1] && fy < r[1] + r[3])) continue;
-      const it = items.get(si) || { si, t: s[1], centers: [] }; it.centers.push([fx, p.box[1] + p.box[3] * 0.85, p.box[3]]); items.set(si, it);
+    const r = detectEvents(A, pl); const L = r.L; const tl = r.tl; const bt = ballTrack(A);
+    for (const e of r.events.concat(r.discarded.filter(x => x.evidence && x.evidence.level === 'media'))) {
+      const key = e.key.split('@').pop(); if (seen.has(key) || A.dense[key]) continue; seen.add(key);
+      // región: jugador + balón en el instante del candidato
+      let bx = null; for (const [si, p] of tl) { const sm = A.samples.get(si); if (sm && Math.abs(sm[1] - e.t) < 0.3 && p.obs) { bx = p.box; break; } }
+      if (!bx) continue; let x0 = bx[0], y0 = bx[1], x1 = bx[0] + bx[2], y1 = bx[1] + bx[3];
+      for (const [, b] of bt.per) if (Math.abs(b.t - e.t) < 0.3) { x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x); y1 = Math.max(y1, b.y); }
+      const pad = bx[3] * 1.2; items.push({ key, t0: Math.max(0, e.tStart - 1.0), t1: e.tEnd + 1.0, rect: [x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad], prio: e.status === 'DUDOSO' ? 0 : 1 });
     }
   }
-  if (items.size) {
-    const list = [...items.values()].sort((a, b) => a.t - b.t); const segs = [];
-    for (const it of list) { const l = segs[segs.length - 1]; if (l && it.t - l[1] < 3) l[1] = it.t; else segs.push([it.t, it.t]); }
-    logLine('Pasada selectiva a resolución original: ' + list.length + ' muestras en ' + segs.length + ' tramos.');
+  if (items.length) {
+    // prioridad a los intervalos con incertidumbre; límite de tiempo para no salirse del presupuesto
+    items.sort((a, b) => a.prio - b.prio || a.t0 - b.t0);
+    const budgetLeft = Math.max(60000, job.budgetMin * 60000 - (performance.now() - t0) - 120000); const perItem = Math.max(400, (S.engineReport && S.engineReport.models && S.engineReport.models.nano ? S.engineReport.models.nano.ms : 120) * 38);
+    const take = items.slice(0, Math.max(10, Math.floor(budgetLeft / perItem))); const skipped = items.length - take.length;
+    logLine('Segunda pasada temporal: ' + take.length + ' candidatos de contacto a 15 fotogramas/s' + (skipped ? ' (' + skipped + ' sin verificar por tiempo; quedan como dudosos)' : '') + '.');
     const wb = performance.now();
-    const r = await wCall({ cmd: 'roiPass', cfg: { mode: A.mode || job.mode, items: list, segments: segs.map(s => [s[0] - 0.05, s[1] + 0.05]) } }, 'roiDone', m => { if (m.type === 'roiProgress') $('#liveSub').textContent = 'Pasada selectiva: ' + m.done + ' / ' + m.total + ' muestras'; });
-    for (const x of r.results) { applyRoiExtra(A, x); A.roiExtra = (A.roiExtra || []).concat([x]); }
-    await persistMeta(A); job.times.roi = performance.now() - wb;
+    const r = await wCall({ cmd: 'verifyPass', cfg: { mode: A.mode || job.mode, fps: 15, items: take } }, 'verifyDone', m => { if (m.type === 'verifyProgress') $('#liveSub').textContent = 'Verificando contactos con fotogramas nuevos: ' + m.done + ' / ' + m.total; });
+    const bt = ballTrack(A);
+    for (const [key, v] of Object.entries(r.results)) {
+      // balón de cada fotograma denso: el candidato coherente con la trayectoria conocida (no el de mayor puntuación)
+      const frames = []; let prev = null;
+      for (const f of v.frames) {
+        let ref = prev; if (!ref) { let bd = Infinity; for (const [, b] of bt.per) { const d = Math.abs(b.t - f.t); if (d < bd && d < 0.5 && b.obs) { bd = d; ref = b; } } }
+        const cs = f.balls.filter(b => b[3] >= 0.2); let pick = null;
+        if (ref) { let bd = Infinity; for (const b of cs) { const d = Math.hypot(b[0] - ref.x, b[1] - ref.y); if (d < bd && d < 0.25 * A.meta.height) { bd = d; pick = b; } } } else pick = cs.filter(b => b[3] >= 0.4).sort((a, b) => b[3] - a[3])[0] || null;
+        const ball = pick ? { x: pick[0], y: pick[1], r: pick[2], q: pick[3], t: f.t, obs: true } : null; if (ball) prev = ball;
+        frames.push({ t: f.t, ball, persons: f.persons });
+      }
+      A.dense[key] = { frames, fps: v.fps };
+    }
+    bump(A); await persistMeta(A); job.times.verify = performance.now() - wb; job.verify = { candidates: items.length, verified: take.length, skipped, inferences: r.inferences, model: r.model, ms: job.times.verify };
   }
-  // --- Eventos finales y exportación ---
-  for (const pl of players) { const r = detectEvents(A, pl, null); pl.anchors = r.L.anchors; queueClips(job, A, pl, r.events, null, exportState, false); }
+  // --- Decisión final y exportación (solo ahora, con la identidad y los contactos resueltos) ---
+  for (const pl of players) { const r = detectEvents(A, pl); pl.anchors = r.L.anchors; pl.discarded = r.discarded.length; queueClips(job, A, pl, r.events, exportState, r.otherTouches); }
   await pumpExport(job, exportState, true);
   job.times.total = performance.now() - t0;
   job.coverage = qc(job, A); job.status = 'done'; job.finished = Date.now(); await saveJob(job);
   await DB.put('stats', { k: job.k, at: Date.now(), duration: meta.duration, analysisMs: job.times.analysis || 0, exportMs: job.times.export || 0, totalMs: job.times.total, mode: A.mode, clips: [...S.clips.values()].filter(c => c.jobId === job.k && c.status === 'ok').length, players: players.length, kind: meta.height <= 480 ? '≤480p' : meta.height <= 720 ? '720p' : '1080p+' });
   logLine('Terminado en ' + fmtMin(job.times.total) + '.');
   const missing = players.filter(p => !p.anchors);
-  if (missing.length) toast('Sin identificación por dorsal para: ' + missing.map(p => p.name).join(', ') + '. Ve a Informes para seleccionarlo manualmente.', 7000);
+  if (missing.length) toast('Sin identificación automática por dorsal para: ' + missing.map(p => p.name).join(', ') + '. El informe muestra la falta de cobertura.', 7000);
 }
-function queueClips(job, A, pl, events, upto, st, provisional) {
-  const clips = clipsFromEvents(A, pl, events, job);
+// Cola de clips: un clip antiguo solo se reutiliza si su firma completa coincide (identidad, estado, intervalo, evidencias, definitivo)
+function queueClips(job, A, pl, events, st, otherTouches) {
+  const clips = clipsFromEvents(A, pl, events, job, otherTouches);
+  const keys = new Set(clips.map(c => c.k));
   for (const c of clips) {
-    if (upto != null && c.end > upto) continue;
     const old = S.clips.get(c.k);
     if (old && old.sig === c.sig && (old.status === 'ok' || old.status === 'queued')) continue;
-    if (old && old.status === 'ok' && old.review && old.review !== 'pending' && old.review !== 'auto') continue; // respeta revisiones manuales
-    c.provisional = provisional; c.status = 'queued'; c.replaced = !!old; if (old) { c.fav = old.fav; }
+    c.status = 'queued'; c.replaced = !!old; if (old) { c.fav = old.fav; if (old.review === 'ok' || old.review === 'no') c.prevReview = old.review; }
     S.clips.set(c.k, c); st.queue.push(c.k);
   }
-  if (!provisional) { // retirar clips provisionales que ya no corresponden a ningún evento
-    const keys = new Set(clips.map(c => c.k));
-    for (const c of S.clips.values()) if (c.jobId === job.k && c.playerId === pl.id && !keys.has(c.k) && c.provisional && c.status === 'ok' && c.review !== 'ok') { c.status = 'retired'; DB.put('clips', Object.assign({}, c, { blob: null })); }
-  }
+  // retirar clips de este jugador que ya no corresponden a ninguna intervención (no se borra nada exportado al dispositivo)
+  for (const c of S.clips.values()) if (c.jobId === job.k && c.playerId === pl.id && !keys.has(c.k) && c.status !== 'retired') { c.status = 'retired'; DB.put('clips', Object.assign({}, c, { blob: null })); }
 }
 async function pumpExport(job, st, wait) {
   if (st.busy) { if (wait) while (st.busy) await sleep(100); else return; }
@@ -710,7 +599,7 @@ function qc(job, A) {
   for (let i = 0; i < samples.length; i++) { const s = samples[i], nx = samples[i + 1]; const dt = nx ? Math.min(nx[1] - s[1], 3) : 0.2; analyzedT += dt; if (s[2]) { activeT += dt; if (s[5].some(b => b[3] >= 0.25)) ballT += dt; } }
   const skippedT = A.skipped.reduce((a, s) => a + (s[1] - s[0]), 0); const reducedT = (A.reduced || []).reduce((a, r) => a + ((r[1] || A.tDone) - r[0]), 0);
   const players = job.players.map(pl => {
-    const r = detectEvents(A, pl, null); const tl = r.tl; let obs = 0, est = 0, conf = 0;
+    const r = detectEvents(A, pl); const tl = r.tl; let obs = 0, est = 0, conf = 0;
     const act = samples.filter(s => s[2]);
     const per = act.length ? (activeT / act.length) : 0;
     for (const s of act) { const p = tl.get(s[0]); if (!p) continue; if (p.obs) obs++; else est++; if (p.state === 'confirmed') conf++; }
@@ -725,8 +614,9 @@ function qc(job, A) {
     const clips = [...S.clips.values()].filter(c => c.jobId === job.k && c.playerId === pl.id && c.status !== 'retired');
     const reads = [...r.L.segs.keys()].flatMap(id => A.tracks.get(id).reads || []);
     return { id: pl.id, name: pl.name, dorsal: pl.dorsal, anchors: r.L.anchors, confirmedAnchors: r.L.confirmed || 0, tracklets: r.L.segs.size, observedT: obs * per, estimatedT: est * per, confirmedT: conf * per,
-      events: r.events.length, byLevel: { alta: r.events.filter(e => e.level === 'alta').length, media: r.events.filter(e => e.level === 'media').length, baja: r.events.filter(e => e.level === 'baja').length },
-      stats: (() => { const st = {}; for (const c of clips.filter(c => c.status === 'ok' && c.review !== 'no')) for (const e of c.events) { const k = e.type.replace(/ \(posible\)/g, ''); const o = st[k] || (st[k] = { v: 0, a: 0, p: 0, pos: 0, neg: 0 }); if (c.review === 'ok') o.v++; else if (e.level === 'alta') o.a++; else o.p++; if (e.tag === 'positiva') o.pos++; if (e.tag === 'a revisar') o.neg++; } return st; })(),
+      events: r.events.length, candidates: r.candidates ? (r.candidates.length != null ? r.candidates.length : r.candidates.size || 0) : 0, byStatus: { CONFIRMADO: r.events.filter(e => e.status === 'CONFIRMADO').length, DUDOSO: r.events.filter(e => e.status === 'DUDOSO').length, DESCARTADO: r.discarded.length },
+      byLevel: { alta: r.events.filter(e => e.status === 'CONFIRMADO').length, media: r.events.filter(e => e.status === 'DUDOSO').length, baja: 0 }, verified: r.events.filter(e => e.dense).length,
+      stats: (() => { const st = {}; for (const c of clips.filter(c => c.status === 'ok' && c.review !== 'no')) for (const e of c.events) { const k = e.type.replace(/ \(posible\)/g, ''); const o = st[k] || (st[k] = { v: 0, a: 0, p: 0, pos: 0, neg: 0 }); if (c.review === 'ok') o.v++; else if (e.status === 'CONFIRMADO') o.a++; else o.p++; if (e.tag === 'positiva') o.pos++; if (e.tag === 'a revisar') o.neg++; } return st; })(),
       clips: clips.filter(c => c.status === 'ok').length, exportErrors: clips.filter(c => c.status === 'error').length, gaps, ocrReads: reads.length, presence, tIn: pl.tIn, tOut: pl.tOut };
   });
   return { duration: meta.duration, analyzedT, activeT, skippedT, reducedT, ballT, analysisMs: job.times.analysis || A.elapsed, exportMs: job.times.export || 0, totalMs: job.times.total,
@@ -1062,12 +952,12 @@ function renderReviewSelectors() {
 function buildReviewList() {
   const jk = $('#rvJob').value, pk = $('#rvPlayer').value, f = $('#rvFilter').value;
   const list = [...S.clips.values()].filter(c => c.jobId === jk && c.status === 'ok' && (!pk || c.playerId === pk))
-    .filter(c => f === 'all' || (f === 'doubt' && c.level !== 'alta') || (f === 'pending' && (c.review === 'pending' || c.review === 'auto')) || (f === 'ok' && c.review === 'ok') || (f === 'fav' && c.fav))
+    .filter(c => f === 'all' || (f === 'doubt' && (c.vstatus || (c.level === 'alta' ? 'CONFIRMADO' : 'DUDOSO')) === 'DUDOSO') || (f === 'pending' && (c.review === 'pending' || c.review === 'auto')) || (f === 'ok' && c.review === 'ok') || (f === 'fav' && c.fav))
     .sort((a, b) => a.start - b.start);
   S.review.list = list; const job = S.jobs.find(j => j.k === jk);
   $('#rvList').innerHTML = list.map((c, i) => { const pl = job && job.players.find(p => p.id === c.playerId);
-    const rv = c.review === 'ok' ? '<span class="tag ok">Aprobado</span>' : c.review === 'no' ? '<span class="tag err">Descartado</span>' : c.level === 'alta' ? '<span class="tag">Automático</span>' : '<span class="tag warn">Dudoso</span>';
-    return `<div class="ci" data-i="${i}" aria-current="${i === S.review.i}">${c.thumb ? `<img src="${c.thumb}" alt="">` : '<img alt="">'}<div><b>${esc(fmtT(c.events[0].t))}</b> · ${esc(c.type)}${c.fav ? ' ★' : ''}<div class="small muted">${esc(pl ? pl.name : '')} · confianza ${esc(c.level)} · ${(c.realEnd - c.realStart).toFixed(0)} s</div>${rv}</div></div>`; }).join('') || '<p class="muted" style="padding:12px">No hay clips con este filtro.</p>';
+    const rv = c.review === 'ok' ? '<span class="tag ok">Aprobado</span>' : c.review === 'no' ? '<span class="tag err">Descartado</span>' : (c.vstatus || (c.level === 'alta' ? 'CONFIRMADO' : 'DUDOSO')) === 'CONFIRMADO' ? '<span class="tag">Confirmado</span>' : '<span class="tag warn">Dudoso</span>';
+    return `<div class="ci" data-i="${i}" aria-current="${i === S.review.i}">${c.thumb ? `<img src="${c.thumb}" alt="">` : '<img alt="">'}<div><b>${esc(fmtT(c.events[0].t))}</b> · ${esc(c.type)}${c.fav ? ' ★' : ''}<div class="small muted">${esc(pl ? pl.name : '')} · ${esc((c.vstatus || '').toLowerCase() || 'confianza ' + c.level)} · ${(c.realEnd - c.realStart).toFixed(0)} s</div>${rv}</div></div>`; }).join('') || '<p class="muted" style="padding:12px">No hay clips con este filtro.</p>';
   if (S.review.i >= list.length) S.review.i = list.length - 1;
 }
 function updEnhBtns() { const c = S.review.list[S.review.i]; $('#rvDlE').classList.toggle('hide', !(c && c.enhanced)); }
@@ -1123,7 +1013,7 @@ async function recomputePlayer(job, pl) {
   const A = await loadAnalysis(job.fp); if (!A) return;
   if (!S.files.has(job.k)) { toast('Selecciona de nuevo el vídeo original para regenerar los clips'); return; }
   await ensureProbe(job); const st = { queue: [], busy: false };
-  const r = detectEvents(A, pl, null); pl.anchors = r.L.anchors; queueClips(job, A, pl, r.events, null, st, false);
+  const r = detectEvents(A, pl); pl.anchors = r.L.anchors; queueClips(job, A, pl, r.events, st, r.otherTouches);
   await pumpExport(job, st, true); job.coverage = qc(job, A); await saveJob(job); buildReviewList();
 }
 
@@ -1142,7 +1032,7 @@ function renderReports() {
    <table class="stack"><thead><tr><th>Desde</th><th>Hasta</th><th>Motivo</th></tr></thead><tbody>${q.skipped.map(s => `<tr><td class="n">${fmtT(s[0])}</td><td class="n">${fmtT(s[1])}</td><td>${esc(s[2])}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">Ninguno</td></tr>'}</tbody></table></div>
    ${q.players.map(pl => `<div class="panel"><h3>${esc(pl.name)} · dorsal ${esc(pl.dorsal)}</h3>
      ${pl.anchors ? (pl.confirmedAnchors ? `<p class="muted small">Identidad confirmada por consenso multifotograma del dorsal en ${pl.confirmedAnchors} tramo(s); ${pl.tracklets} tramos enlazados en total.</p>` : `<p><span class="tag warn">Identidad probable</span> Hay lecturas del dorsal, pero no alcanzan el consenso multifotograma necesario para confirmarla: revisa los clips. <button data-manual="${pl.id}">Confirmar seleccionando al jugador</button></p>`) : `<p><span class="tag err">Dorsal no identificado</span> El dorsal no pudo leerse con suficientes evidencias. <button data-manual="${pl.id}" class="w">Seleccionar jugador manualmente</button></p>`}
-     <div class="kpis">${[['Observado en juego', fmtT(pl.observedT)], ['Posición estimada', fmtT(pl.estimatedT)], ['Identidad confirmada', fmtT(pl.confirmedT)], ['Intervenciones', pl.events], ['Fiables (alta)', pl.byLevel.alta], ['Dudosas', pl.byLevel.media + pl.byLevel.baja], ['Clips', pl.clips], ['Errores de exportación', pl.exportErrors]].map(([a, v]) => `<div class="kpi"><b>${esc(v)}</b><span>${esc(a)}</span></div>`).join('')}</div>
+     <div class="kpis">${[['Observado en juego', fmtT(pl.observedT)], ['Posición estimada', fmtT(pl.estimatedT)], ['Identidad confirmada', fmtT(pl.confirmedT)], ['Intervenciones', pl.events], ['Confirmadas', pl.byStatus ? pl.byStatus.CONFIRMADO : pl.byLevel.alta], ['Dudosas', pl.byStatus ? pl.byStatus.DUDOSO : pl.byLevel.media + pl.byLevel.baja], ['Descartadas', pl.byStatus ? pl.byStatus.DESCARTADO : '—'], ['Verificadas a 15 fps', pl.verified != null ? pl.verified : '—'], ['Clips', pl.clips], ['Errores de exportación', pl.exportErrors]].map(([a, v]) => `<div class="kpi"><b>${esc(v)}</b><span>${esc(a)}</span></div>`).join('')}</div>
      ${pl.stats && Object.keys(pl.stats).length ? `<h3 style="margin-top:14px">Estadísticas derivadas de acciones</h3><p class="muted small">Calculadas solo a partir de los clips de este análisis. No son estadísticas oficiales completas del partido.</p>
      <table class="stack"><thead><tr><th>Acción</th><th class="n">Verificadas</th><th class="n">Automáticas</th><th class="n">Pendientes</th><th class="n">Positivas</th><th class="n">A revisar</th></tr></thead><tbody>${Object.entries(pl.stats).map(([k, o]) => `<tr><td>${esc(k)}</td><td class="n">${o.v}</td><td class="n">${o.a}</td><td class="n">${o.p}</td><td class="n">${o.pos}</td><td class="n">${o.neg}</td></tr>`).join('')}</tbody></table>` : ''}
      <p class="small" style="margin:10px 0 4px"><b>En el campo:</b> ${pl.tIn != null || pl.tOut != null ? esc((pl.tIn != null ? 'entra min ' + Math.round(pl.tIn / 60) : 'desde el inicio') + ' · ' + (pl.tOut != null ? 'sale min ' + Math.round(pl.tOut / 60) : 'hasta el final') + ' (indicado por ti)') : 'todo el partido'} <button data-mins="${pl.id}" style="min-height:36px">Corregir minutos</button></p>
@@ -1157,7 +1047,7 @@ function reportRows(job, plId) {
     const pl = job.players.find(p => p.id === c.playerId); const team = (job.teams || []).find(t => t.idx === +pl.team);
     const i = [...S.clips.values()].filter(x => x.jobId === job.k && x.playerId === c.playerId && x.status === 'ok').sort((a, b) => a.start - b.start).indexOf(c);
     for (const e of c.events) rows.push({ equipo: team ? team.name : '', dorsal: pl.dorsal, jugador: pl.name, partido: job.matchName || job.fileName, fecha: job.date || '', tiempo_intervencion: fmtT(e.t), tiempo_s: Math.round(e.t * 10) / 10, tipo_accion: e.type, valoracion: e.tag === 'positiva' ? 'positiva' : e.tag === 'a revisar' ? 'susceptible de mejora' : 'neutra', resultado_observado: e.result || '',
-      inicio_corte: Math.round(c.realStart * 100) / 100, final_corte: Math.round(c.realEnd * 100) / 100, duracion: Math.round((c.realEnd - c.realStart) * 100) / 100, estado_revision: c.review === 'ok' ? 'aprobado' : c.review === 'no' ? 'descartado' : c.level === 'alta' ? 'detectado automáticamente' : 'pendiente de revisión',
+      inicio_corte: Math.round(c.realStart * 100) / 100, final_corte: Math.round(c.realEnd * 100) / 100, duracion: Math.round((c.realEnd - c.realStart) * 100) / 100, estado_revision: c.review === 'ok' ? 'aprobado' : c.review === 'no' ? 'descartado' : (c.vstatus || (c.level === 'alta' ? 'CONFIRMADO' : 'DUDOSO')) === 'CONFIRMADO' ? 'confirmado automáticamente' : 'dudoso: pendiente de revisión', estado_v4: c.vstatus || null, identidad: c.identity || null,
       confianza: e.level, archivo_mp4: clipName(job, pl, c, i), evidencias: `${e.n} contactos; balon ${e.ball}; identidad ${e.identity}; disputa ${e.amb}`, favorito: c.fav ? 'si' : '' });
   }
   return rows;
@@ -1178,7 +1068,8 @@ async function zipPlayer(job, plId) {
     for (let i = 0; i < cl.length; i++) {
       const c = cl[i]; let data = c.blob;
       if (mode === 'edit' && canReexport) { try { const r = await exportClip(job, Object.assign({}, c, { exact: false })); if (r.check.ok) data = r.blob; } catch (e) {} toast('Preparando clips… ' + (++n)); }
-      files.push({ name: `${safe(pl.name)}/${safe(job.matchName || job.fileName)}/${clipName(job, pl, c, i)}`, data });
+      const sub = c.review === 'ok' ? 'confirmados' : (c.vstatus || (c.level === 'alta' ? 'CONFIRMADO' : 'DUDOSO')) === 'CONFIRMADO' ? 'confirmados' : 'dudosos';
+      files.push({ name: `${safe(pl.name)}/${safe(job.matchName || job.fileName)}/${sub}/${clipName(job, pl, c, i)}`, data });
       if (withEnh && c.enhanced) files.push({ name: `${safe(pl.name)}/${safe(job.matchName || job.fileName)}/mejorados/${clipName(job, pl, c, i).replace(/\.mp4$/, '_mejorado.mp4')}`, data: c.enhanced });
     }
     files.push({ name: `${safe(pl.name)}/${safe(job.matchName || job.fileName)}/informe.csv`, data: toCsv(reportRows(job, pl.id)) });
@@ -1242,22 +1133,23 @@ async function manualSelect(job, plId) {
 
 /* ================= Aprendizaje local de correcciones =================
    Ajusta reglas y umbrales (no reentrena ningún modelo neuronal). Todo queda en este navegador y se puede deshacer. */
-async function loadLearn() { const r = await DB.get('stats', 'learn'); S.learn = (r && Array.isArray(r.reviews)) ? r : { k: 'learn', reviews: [], identity: 0, retype: 0 }; LEARN = Object.assign({}, LEARN_DEF, S.learn.adjust || {}); }
+async function loadLearn() { const r = await DB.get('stats', 'learn'); S.learn = (r && Array.isArray(r.reviews)) ? r : { k: 'learn', reviews: [], identity: 0, retype: 0 }; LEARN = Object.assign({}, LEARN_DEF); }
 async function recordReview(c, val) {
   if (!S.learn) await loadLearn(); const dmin = Math.min(...c.events.flatMap(e => (e.evidence || []).map(x => x[2])), 1);
   S.learn.reviews.push({ level: c.level, d: dmin, ok: val === 'ok', at: Date.now() }); if (S.learn.reviews.length > 2000) S.learn.reviews.shift();
   const R = S.learn.reviews, adj = {};
   const low = R.filter(r => r.level === 'baja'); if (low.length >= 10 && low.filter(r => !r.ok).length / low.length >= 0.7) adj.minLevel = 'media';
   const far = R.filter(r => r.d > 0.42 && r.d <= 1); if (far.length >= 10 && far.filter(r => !r.ok).length / far.length >= 0.7) adj.contactMax = 0.42;
-  S.learn.adjust = adj; LEARN = Object.assign({}, LEARN_DEF, adj); await DB.put('stats', S.learn);
+  // V4: las revisiones se registran como estadística, pero NO modifican umbrales ni filtran detecciones (no hay base de validación que lo justifique)
+  void adj; S.learn.adjust = {}; LEARN = Object.assign({}, LEARN_DEF); await DB.put('stats', S.learn);
 }
 async function renderLearn() {
   if (!S.learn) await loadLearn(); const R = S.learn.reviews; const by = l => { const x = R.filter(r => r.level === l); return x.length ? x.filter(r => r.ok).length + ' aprobadas / ' + x.filter(r => !r.ok).length + ' descartadas' : 'sin revisiones'; };
   const a = S.learn.adjust || {};
   $('#learnInfo').innerHTML = `<p>Revisiones registradas: ${R.length} · correcciones de identidad: ${S.learn.identity || 0} · tipos de acción corregidos: ${S.learn.retype || 0}.</p>
     <p class="small">Confianza alta: ${esc(by('alta'))} · media: ${esc(by('media'))} · baja: ${esc(by('baja'))}.</p>
-    <p class="small"><b>Ajustes activos:</b> ${a.minLevel ? 'no se generan clips de confianza baja (descartas la mayoría); ' : ''}${a.contactMax ? 'distancia máxima balón–pie más estricta (0,42 en vez de 0,55); ' : ''}${!a.minLevel && !a.contactMax ? 'ninguno todavía (se activan con al menos 10 revisiones de un mismo tipo).' : ''}</p>
-    <p class="muted small">Estos ajustes modifican reglas y umbrales del detector de acciones; los modelos de IA no se reentrenan. Las correcciones de identidad se aplican dentro de cada partido.</p>`;
+    <p class="small"><b>Ajustes automáticos:</b> desactivados en V4. Tus revisiones se guardan solo como estadística; no cambian umbrales ni ocultan detecciones hasta que exista una validación con vídeos anotados.</p>
+    <p class="muted small">Los modelos de IA no se reentrenan. Las correcciones de identidad se aplican dentro de cada partido.</p>`; void a;
 }
 /* ================= Banco de pruebas ================= */
 async function runBench() {

@@ -8,7 +8,7 @@ ort.env.wasm.wasmPaths = BASE + 'vendor/';
 // Varios hilos solo si la página está aislada (versión web con coi-serviceworker); dentro de Claude, un hilo.
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, Math.min(4, ((self.navigator && navigator.hardwareConcurrency) || 2) - 1)) : 1;
 
-const ENGINE_VERSION = 'fie-1.0.0';
+const ENGINE_VERSION = 'v4-1.0.0';
 const MODELS = {
   nano: { parts: ['models/yolox_nano.wasm'], fp16: ['models/yolox_nano_fp16.wasm'], size: 416, name: 'YOLOX-Nano (COCO, Apache-2.0)' },
   s: { parts: ['models/yolox_s.part0.wasm', 'models/yolox_s.part1.wasm'], fp16: ['models/yolox_s_fp16.wasm'], size: 640, name: 'YOLOX-S (COCO, Apache-2.0)' }
@@ -16,9 +16,9 @@ const MODELS = {
 const REC = { parts: ['models/ppocr_rec.wasm'], name: 'PP-OCRv3 reconocimiento de texto (Apache-2.0)' };
 const REC_DIG = { 0: [26, 5742], 1: [93, 5739], 2: [25, 5878], 3: [94, 5740], 4: [632, 6118], 5: [631, 6117], 6: [933, 5879], 7: [29, 5743], 8: [27, 5825], 9: [1109, 5741] };
 const MODES = {
-  fast:      { fps: 3, global: 'nano', roi: 'nano', roiMax: 1, ocrPerSample: 1, minFps: 1.5 },
-  smart:     { fps: 5, global: 'nano', roi: 's',    roiMax: 2, ocrPerSample: 3, minFps: 2 },
-  precision: { fps: 8, global: 's',    roi: 's',    roiMax: 4, ocrPerSample: 4, minFps: 4 }
+  fast:      { fps: 4, global: 'nano', roi: 'nano', roiMax: 1, ocrPerSample: 2, minFps: 3 },
+  smart:     { fps: 6, global: 'nano', roi: 's',    roiMax: 2, ocrPerSample: 3, minFps: 4 },
+  precision: { fps: 8, global: 's',    roi: 's',    roiMax: 4, ocrPerSample: 4, minFps: 6 }
 };
 
 let file = null, V = null, A = null, vcfg = null, meta = null;
@@ -373,6 +373,21 @@ function laplaceVar(d, w, h) {
 }
 
 /* ---------------- Seguimiento (tracklets) ---------------- */
+// Algoritmo húngaro (asignación de coste mínimo) para matrices rectangulares. Devuelve, por fila, la columna asignada o -1.
+function hungarian(C) {
+  const n = C.length, m = C[0] ? C[0].length : 0; if (!n || !m) return new Array(n).fill(-1);
+  const N = Math.max(n, m); const a = []; for (let i = 0; i < N; i++) { a.push(new Float64Array(N)); for (let j = 0; j < N; j++) a[i][j] = (i < n && j < m) ? C[i][j] : 1e5; }
+  const u = new Float64Array(N + 1), v = new Float64Array(N + 1), p = new Int32Array(N + 1), way = new Int32Array(N + 1);
+  for (let i = 1; i <= N; i++) {
+    p[0] = i; let j0 = 0; const minv = new Float64Array(N + 1).fill(Infinity); const used = new Uint8Array(N + 1);
+    do { used[j0] = 1; const i0 = p[j0]; let delta = Infinity, j1 = 0;
+      for (let j = 1; j <= N; j++) if (!used[j]) { const cur = a[i0 - 1][j - 1] - u[i0] - v[j]; if (cur < minv[j]) { minv[j] = cur; way[j] = j0; } if (minv[j] < delta) { delta = minv[j]; j1 = j; } }
+      for (let j = 0; j <= N; j++) if (used[j]) { u[p[j]] += delta; v[j] -= delta; } else minv[j] -= delta;
+      j0 = j1; } while (p[j0] !== 0);
+    do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0);
+  }
+  const res = new Array(n).fill(-1); for (let j = 1; j <= N; j++) if (p[j] && p[j] <= n && j <= m) res[p[j] - 1] = j - 1; return res;
+}
 class Tracker {
   constructor(state) {
     this.next = 1; this.active = []; this.lastT = null; this.closedOut = [];
@@ -397,23 +412,31 @@ class Tracker {
     const med = a => { if (a.length < 3) return 0; const s = a.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
     const cam = [med(dx), med(dy)]; this.cam = cam;
     for (const tr of trs) { tr.px += cam[0]; tr.py += cam[1]; }
-    // Coste combinado: distancia normalizada + apariencia + equipo
-    const pairs = [];
-    for (let a = 0; a < trs.length; a++) for (let b = 0; b < dets.length; b++) {
-      const tr = trs[a], d = dets[b];
-      if (tr.team >= 0 && d.team >= 0 && d.team !== tr.team) continue;
+    // Coste combinado: distancia normalizada + apariencia + equipo (infinito si no es compatible)
+    const BIG = 1e6;
+    const costOf = (tr, d, strict) => {
+      if (tr.team >= 0 && d.team >= 0 && d.team !== tr.team) return BIG;
       const dist = Math.hypot(d.cx - tr.px, d.cy - tr.py) / Math.max(tr.h, d.h);
-      const gate = 0.7 + 3.0 * Math.min(dt, 1.2) + 0.5 * tr.miss;
-      if (dist > gate) continue;
+      const gate = (0.7 + 3.0 * Math.min(dt, 1.2) + 0.5 * tr.miss) * (strict ? 0.7 : 1);
+      if (dist > gate) return BIG;
       const app = d.hist && tr.hist ? 1 - histSim(d.hist, tr.hist) : 0.5;
       const sz = Math.abs(Math.log(d.h / tr.h));
       const wApp = tr.crowd ? 0.5 : 1.2; // en cruces pesa más la continuidad del movimiento
-      pairs.push([dist / gate + wApp * app + 0.8 * sz, a, b]);
-    }
-    pairs.sort((x, y) => x[0] - y[0]);
-    const ua = new Set(), ub = new Set();
-    for (const [c, a, b] of pairs) {
-      if (ua.has(a) || ub.has(b)) continue; ua.add(a); ub.add(b);
+      return dist / gate + wApp * app + 0.8 * sz;
+    };
+    // Asignación global de coste mínimo (algoritmo húngaro) en dos niveles de confianza, inspirado en ByteTrack:
+    // 1º detecciones seguras con todas las pistas; 2º detecciones de baja confianza solo con pistas sin emparejar y puerta más estricta.
+    const hi = [], lo = []; dets.forEach((d, b) => (d.s >= 0.5 ? hi : lo).push(b));
+    const ua = new Set(), ub = new Set(); const match = [];
+    const stage = (rows, cols, strict) => {
+      if (!rows.length || !cols.length) return;
+      const C = rows.map(a => cols.map(b => costOf(trs[a], dets[b], strict)));
+      const asg = hungarian(C);
+      asg.forEach((j, i) => { if (j >= 0 && C[i][j] < BIG) { match.push([rows[i], cols[j]]); ua.add(rows[i]); ub.add(cols[j]); } });
+    };
+    stage(trs.map((_, a) => a), hi, false);
+    stage(trs.map((_, a) => a).filter(a => !ua.has(a)), lo, true);
+    for (const [a, b] of match) {
       const tr = trs[a], d = dets[b];
       const vx = (d.cx - tr.cx - cam[0]) / dt, vy = (d.cy - tr.cy - cam[1]) / dt;
       tr.vx = 0.6 * tr.vx + 0.4 * vx; tr.vy = 0.6 * tr.vy + 0.4 * vy;
@@ -424,7 +447,35 @@ class Tracker {
       if (d.hist && !crowded) { if (!tr.hist) tr.hist = Array.from(d.hist); else for (let i = 0; i < 20; i++) tr.hist[i] = 0.85 * tr.hist[i] + 0.15 * d.hist[i]; }
       if (d.team >= 0) tr.votes[d.team] = (tr.votes[d.team] || 0) + 1;
       tr.team = majority(tr.votes);
-      tr.boxes.push([si, r1(d.x), r1(d.y), r1(d.w), r1(d.h), 1, crowded ? 1 : 0]); d.tid = tr.id;
+      tr.boxes.push([si, r1(d.x), r1(d.y), r1(d.w), r1(d.h), 1, crowded ? 1 : 0]); d.tid = tr.id; tr.lastDet = d;
+    }
+    // Cruces entre compañeros: al separarse, si la apariencia no distingue con claridad quién es quién, la trayectoria se divide
+    // (se cierran ambas y empiezan pistas nuevas) en lugar de continuar con una asociación arbitraria. El enlace posterior decide con dorsales.
+    const matched = match.map(([a]) => trs[a]);
+    for (let i = 0; i < matched.length; i++) for (let j = i + 1; j < matched.length; j++) {
+      const A1 = matched[i], B1 = matched[j]; if (A1.team !== B1.team || A1.team < 0) continue;
+      const ov = iou([A1.cx - A1.w / 2, A1.cy - A1.h / 2, A1.w, A1.h], [B1.cx - B1.w / 2, B1.cy - B1.h / 2, B1.w, B1.h]);
+      if (ov > 0.3) { if (!A1.cross) A1.cross = { other: B1.id, hist: A1.hist ? A1.hist.slice() : null }; if (!B1.cross) B1.cross = { other: A1.id, hist: B1.hist ? B1.hist.slice() : null }; }
+    }
+    const splits = [];
+    for (const tr of matched) {
+      if (!tr.cross) continue; const o = trs.find(x => x.id === tr.cross.other);
+      const sep = !o || iou([tr.cx - tr.w / 2, tr.cy - tr.h / 2, tr.w, tr.h], [o.cx - o.w / 2, o.cy - o.h / 2, o.w, o.h]) < 0.05;
+      if (!sep) continue;
+      let ambiguous = true;
+      if (o && o.cross && tr.cross.hist && o.cross.hist && tr.lastDet && tr.lastDet.hist && o.lastDet && o.lastDet.hist) {
+        const keep = (1 - histSim(tr.cross.hist, tr.lastDet.hist)) + (1 - histSim(o.cross.hist, o.lastDet.hist));
+        const swap = (1 - histSim(tr.cross.hist, o.lastDet.hist)) + (1 - histSim(o.cross.hist, tr.lastDet.hist));
+        ambiguous = !(swap - keep > 0.12);
+      }
+      if (ambiguous) splits.push(tr); else { tr.cross = null; if (o) o.cross = null; }
+    }
+    for (const tr of splits) {
+      if (!trs.includes(tr) || tr.splitDone) continue; tr.splitDone = true;
+      const last = tr.boxes.pop(); tr.crowdEnd = true; this.close(tr);
+      const nt = { id: this.next++, cx: tr.cx, cy: tr.cy, w: tr.w, h: tr.h, vx: tr.vx, vy: tr.vy, miss: 0, hits: 1, lastSeen: t, t0: t, hist: tr.lastDet && tr.lastDet.hist ? Array.from(tr.lastDet.hist) : null,
+        votes: {}, team: tr.team, boxes: [last], reads: [], ocrAt: -9, crowdStart: true };
+      if (tr.team >= 0) nt.votes[tr.team] = 1; if (tr.lastDet) tr.lastDet.tid = nt.id; trs[trs.indexOf(tr)] = nt; this.splits = (this.splits || 0) + 1;
     }
     // Pistas no emparejadas: posición estimada o cierre
     const keep = [];
@@ -435,7 +486,7 @@ class Tracker {
       tr.boxes.push([si, r1(tr.cx - tr.w / 2), r1(tr.cy - tr.h / 2), r1(tr.w), r1(tr.h), 0]); keep.push(tr);
     });
     dets.forEach((d, b) => {
-      if (ub.has(b)) return;
+      if (ub.has(b) || d.s < 0.5) return; // las detecciones dudosas no crean pistas nuevas
       const tr = { id: this.next++, cx: d.cx, cy: d.cy, w: d.w, h: d.h, vx: 0, vy: 0, miss: 0, hits: 1, lastSeen: t, t0: t, hist: d.hist ? Array.from(d.hist) : null,
         votes: {}, team: d.team, boxes: [[si, r1(d.x), r1(d.y), r1(d.w), r1(d.h), 1]], reads: [], ocrAt: -9 };
       if (d.team >= 0) tr.votes[d.team] = 1; d.tid = tr.id; keep.push(tr);
@@ -453,7 +504,7 @@ class Tracker {
 function majority(v) { let b = -1, m = 0; for (const k in v) if (v[k] > m) { m = v[k]; b = +k; } return b; }
 function r1(x) { return Math.round(x * 10) / 10; }
 function exportTrack(tr) {
-  return { id: tr.id, team: tr.team, votes: tr.votes, t0: tr.t0, t1: tr.lastSeen, hits: tr.hits, hist: tr.hist ? tr.hist.map(x => Math.round(x * 1000) / 1000) : null, boxes: tr.boxes, reads: tr.reads };
+  return { id: tr.id, team: tr.team, votes: tr.votes, t0: tr.t0, t1: tr.lastSeen, hits: tr.hits, crowdEnd: !!tr.crowdEnd, crowdStart: !!tr.crowdStart, hist: tr.hist ? tr.hist.map(x => Math.round(x * 1000) / 1000) : null, boxes: tr.boxes, reads: tr.reads };
 }
 
 /* ---------------- OCR de dorsales ----------------
@@ -490,6 +541,11 @@ function digitGroups(d, W, H) {
     for (const c of keep) { let grp = keep.filter(e => Math.abs(e.h - c.h) < 0.25 * c.h && Math.abs(e.cy - c.cy) < 0.3 * c.h && Math.abs(e.cx - c.cx) < 2.2 * c.h); if (grp.length > 2) grp = grp.sort((a, b) => b.n - a.n).slice(0, 2); if (grp.reduce((a, e) => a + e.n, 0) > best.reduce((a, e) => a + e.n, 0)) best = grp; }
     if (!best.length) continue;
     const x0 = Math.min(...best.map(c => c.x)), y0 = Math.min(...best.map(c => c.y)), x1 = Math.max(...best.map(c => c.x + c.w)), y1 = Math.max(...best.map(c => c.y + c.h)); const h = y1 - y0;
+    // ¿Es un dorsal visible? Centrado en la espalda, sin tocar los bordes del recorte (publicidad, otro jugador, fondo),
+    // con tamaño plausible respecto al cuerpo y contraste suficiente.
+    const gcx = (x0 + x1) / 2 / W; if (gcx < 0.22 || gcx > 0.78) continue;
+    if (x0 <= 1 || y0 <= 1 || x1 >= W - 1 || y1 >= H - 1) continue;
+    if (h < 0.25 * H || h > 0.8 * H || hi - med < 40) continue;
     const mx = best.length === 1 ? 1.0 : 0.6; // una sola cifra aislada: margen mayor por si la otra (p. ej. un «1» fino) no se separó
     out.push([Math.max(0, x0 - h * mx), Math.max(0, y0 - h * 0.35), Math.min(W, x1 + h * mx), Math.min(H, y1 + h * 0.35)]);
   }
@@ -623,9 +679,12 @@ async function analyze(cfg) {
       dets.push({ x: p[0], y: p[1], w: p[2], h: p[3], s: p[4], cx: p[0] + p[2] / 2, cy: p[1] + p[3] / 2, team, hist: ft.n > 6 ? ft.hist : null, lab: ft.lab });
     }
     timing.feat += performance.now() - t1;
-    const active = st.green >= 0.3 && dets.length >= 4;
+    const maxH = dets.length ? Math.max(...dets.map(d => d.h)) / meta.height : 0;
+    // Estados de escena: 1 juego visible · 2 primer plano · 3 interrupción · 4 plano no clasificable (público, publicidad, banquillo)
+    const scene = maxH >= 0.35 ? 2 : (st.green >= 0.3 && dets.length >= 4) ? 1 : (st.green >= 0.3 ? 3 : 4);
+    const active = scene === 1;
     t1 = performance.now();
-    tracker.update(si, t, active ? dets : []);
+    tracker.update(si, t, (scene === 1 || scene === 2) ? dets : []); // en primeros planos también se siguen jugadores (dorsales grandes)
     timing.track += performance.now() - t1;
     // --- Balón: Nivel 2 (regiones a resolución original) ---
     t1 = performance.now();
@@ -655,18 +714,27 @@ async function analyze(cfg) {
     }
     timing.roi += performance.now() - t1;
     // seguimiento del balón (para guiar las regiones)
-    const bestB = ballC.filter(b => b[3] >= 0.25).sort((a, b) => b[3] - a[3])[0];
-    if (bestB) ball = { x: bestB[0], y: bestB[1], t, h: ball ? ball.h : 60 };
-    // --- OCR selectivo ---
-    if (active && !keyOnly) {
+    // Seguimiento temporal del balón para guiar las regiones: se elige el candidato coherente con la trayectoria anterior,
+    // no el de mayor puntuación. Solo se reinicia con un candidato muy seguro tras perder el balón.
+    let bestB = null;
+    { const k = meta.height / 720; const cam = tracker.cam || [0, 0];
+      const pred = ball ? { x: ball.x + (ball.vx || 0) * (t - ball.t) + cam[0], y: ball.y + (ball.vy || 0) * (t - ball.t) + cam[1] } : null;
+      const gate = ball ? (30 + 90 * Math.min(1, t - ball.t)) * k + 0.6 * Math.hypot(ball.vx || 0, ball.vy || 0) * Math.min(1, t - ball.t) : 0;
+      const cs = ballC.filter(b => b[3] >= 0.2);
+      if (pred) { let bd = Infinity; for (const b of cs) { const d = Math.hypot(b[0] - pred.x, b[1] - pred.y); if (d < gate && d - 40 * b[3] < bd) { bd = d - 40 * b[3]; bestB = b; } } }
+      if (!bestB && (!ball || t - ball.t > 0.5)) bestB = cs.filter(b => b[3] >= 0.45).sort((a, b) => b[3] - a[3])[0] || null;
+      if (bestB) { const nb = { x: bestB[0], y: bestB[1], t, h: ball ? ball.h : 60, vx: 0, vy: 0 }; if (ball && t > ball.t) { nb.vx = 0.5 * (ball.vx || 0) + 0.5 * (bestB[0] - ball.x - cam[0]) / (t - ball.t); nb.vy = 0.5 * (ball.vy || 0) + 0.5 * (bestB[1] - ball.y - cam[1]) / (t - ball.t); } ball = nb; } }
+    // --- OCR selectivo (también en primeros planos e interrupciones: aportan dorsales para identificar después) ---
+    if ((scene === 1 || scene === 2 || scene === 3) && !keyOnly) {
       let n = 0;
-      const cands = tracker.active.filter(tr => tr.miss === 0 && tr.h >= 40 && t - tr.ocrAt > (targetTeams.has(tr.team) ? 0.5 : 1.2) && !consensusOf(tr.reads) && tr.reads.length < (targetTeams.has(tr.team) ? 24 : 10))
+      const ocrGap = tr => { const nums = new Set(tr.reads.filter(r => r[1] >= 60).map(r => r[0])); if (nums.size >= 2) return 0.5; /* conflicto: más lecturas */ if (consensusOf(tr.reads)) return 3; /* consenso: seguir comprobando a ritmo bajo */ return targetTeams.has(tr.team) ? 0.5 : 1.2; };
+      const cands = tracker.active.filter(tr => tr.miss === 0 && tr.h >= 40 && t - tr.ocrAt > ocrGap(tr) && tr.reads.length < 40)
         .filter(tr => !tracker.active.some(o => o !== tr && o.miss === 0 && iou([o.cx - o.w / 2, o.cy - o.h / 2, o.w, o.h], [tr.cx - tr.w / 2, tr.cy - tr.h / 2, tr.w, tr.h]) > 0.15))
         .sort((a, b) => (targetTeams.has(b.team) - targetTeams.has(a.team)) || b.h - a.h);
       for (const tr of cands) { if (n >= ocrMax) break; if (await requestOCR(frame, tr, si, t)) n++; }
     }
     frame.close();
-    block.samples.push([si, Math.round(t * 1000) / 1000, active ? 1 : 0, Math.round(st.green * 100) / 100, dets.length, ballC, rois, keyOnly ? 1 : 0, tracker.cam ? Math.round(tracker.cam[0]) : 0, tracker.cam ? Math.round(tracker.cam[1]) : 0]);
+    block.samples.push([si, Math.round(t * 1000) / 1000, active ? 1 : 0, Math.round(st.green * 100) / 100, dets.length, ballC, rois, keyOnly ? 1 : 0, tracker.cam ? Math.round(tracker.cam[0]) : 0, tracker.cam ? Math.round(tracker.cam[1]) : 0, scene]);
     si++;
     // --- Inactividad y vigilancia ligera ---
     let ret = {};
@@ -674,8 +742,8 @@ async function analyze(cfg) {
       if (inactiveSince != null && t - inactiveSince >= 8) block.skipped.push([inactiveSince, t, surveil || 'sin juego visible']);
       inactiveSince = null; lastActive = t; surveil = null; if (keyOnly) ret.keyOnly = false;
     } else {
-      if (inactiveSince == null) { inactiveSince = t; surveil = st.green < 0.3 ? 'plano sin terreno de juego (público, banquillo, primer plano, publicidad o repetición)' : 'terreno de juego sin juego (descanso, antes o después del partido, interrupción)'; }
-      if (!keyOnly && t - inactiveSince >= 8 && cfg.mode !== 'precision') ret.keyOnly = true;
+      if (inactiveSince == null) { inactiveSince = t; surveil = scene === 2 ? 'primer plano (se siguen leyendo dorsales)' : scene === 4 ? 'plano no clasificable (público, banquillo, publicidad o posible repetición)' : 'interrupción o terreno de juego sin juego (descanso, antes o después del partido)'; }
+      if (!keyOnly && t - inactiveSince >= 8 && cfg.mode !== 'precision' && scene !== 2) ret.keyOnly = true;
     }
     // --- Presupuesto de tiempo ---
     const el = performance.now() - wall0; const prog = (t - tStart) / Math.max(1, tEnd - tStart);
@@ -723,6 +791,38 @@ async function roiPass(cfg) {
     post({ type: 'roiProgress', done: out.length, total: want.size });
   }
   post({ type: 'roiDone', results: out, elapsed: performance.now() - wall0 });
+}
+
+/* ---------------- Segunda pasada temporal: verificación de contactos a mayor frecuencia ----------------
+   Recibe candidatos de contacto, vuelve a decodificar el vídeo original alrededor de cada uno (fotogramas nuevos, no las
+   muestras de la primera pasada) y analiza balón y jugadores en la región a resolución original. */
+async function verifyPass(cfg) {
+  cancelled = false; const mode = MODES[cfg.mode] || MODES.smart; await init(['nano']);
+  if (mode.roi === 's' && !(bench.nano > 150)) { try { await init(['s']); } catch (e) {} }
+  const key = sessions[roiModelFor(mode)] ? roiModelFor(mode) : 'nano';
+  const fps = cfg.fps || 15; const items = cfg.items.slice().sort((a, b) => a.t0 - b.t0);
+  // fusionar ventanas cercanas para decodificar cada tramo una sola vez
+  const wins = []; for (const it of items) { const l = wins[wins.length - 1]; if (l && it.t0 <= l.t1 + 0.5) { l.t1 = Math.max(l.t1, it.t1); l.items.push(it); } else wins.push({ t0: it.t0, t1: it.t1, items: [it] }); }
+  const out = {}; for (const it of items) out[it.key] = { frames: [], fps };
+  const w0 = performance.now(); let done = 0, inf = 0;
+  for (const w of wins) {
+    if (cancelled) break; let next = w.t0;
+    await decodeRange(syncAtOrBefore(w.t0), Math.min(V.n, sampleIndexAfter(w.t1) + 2), async (frame, t) => {
+      if (t + 1e-4 >= next && t >= w.t0 - 1e-3 && t <= w.t1 + 1e-3) {
+        next = t + 1 / fps;
+        for (const it of w.items) {
+          if (t < it.t0 - 1e-3 || t > it.t1 + 1e-3) continue;
+          const [rx, ry, rw, rh] = it.rect; const side = Math.round(Math.min(Math.max(meta.width, meta.height), Math.max(320, 1.25 * Math.max(rw, rh))));
+          const sx = Math.max(0, Math.min(meta.width - side, rx + rw / 2 - side / 2)), sy = Math.max(0, Math.min(meta.height - side, ry + rh / 2 - side / 2));
+          const R = await detect(key, frame, sx, sy, Math.min(side, meta.width), Math.min(side, meta.height), null); inf++;
+          out[it.key].frames.push({ t: Math.round(t * 1000) / 1000, balls: R.balls.map(b => [r1(b[0]), r1(b[1]), r1(b[2]), Math.round(b[3] * 1000) / 1000]), persons: R.persons.map(p => [r1(p[0]), r1(p[1]), r1(p[2]), r1(p[3]), Math.round(p[4] * 100) / 100]) });
+        }
+      }
+      frame.close();
+    });
+    done += w.items.length; post({ type: 'verifyProgress', done, total: items.length });
+  }
+  post({ type: 'verifyDone', results: out, elapsed: performance.now() - w0, inferences: inf, model: key, fps });
 }
 
 /* ---------------- Fotogramas concretos (calibración, miniaturas, selección manual) ---------------- */
@@ -775,6 +875,7 @@ self.onmessage = async (e) => {
     else if (m.cmd === 'frames') await grabFrames(m);
     else if (m.cmd === 'analyze') await analyze(m.cfg);
     else if (m.cmd === 'roiPass') await roiPass(m.cfg);
+    else if (m.cmd === 'verifyPass') await verifyPass(m.cfg);
     else if (m.cmd === 'ocrRes') { if (self._tracker) applyOcr(m, self._tracker); else pendingOcr.push(m); }
     else if (m.cmd === 'hints') { /* actualizado en analyze */ hintsUpdate = m.ids; }
     else if (m.cmd === 'pause') paused = true;
