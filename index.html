@@ -53,6 +53,9 @@ main{max-width:1240px;margin:0 auto;padding:clamp(16px,3vw,36px) max(4vw,14px) 8
 .stmsg{position:absolute;inset:0;display:grid;place-items:center;color:#fff;text-align:center;padding:20px;font-size:15px}
 .tl2{position:relative;height:30px;margin-top:10px;border-radius:6px;background:var(--pitch2);cursor:pointer}.tl2 i{position:absolute;top:0;bottom:0}.tl2 .head{width:2px;background:#fff;left:0;z-index:2}.tl2 .mk{width:4px;background:var(--card);border-radius:2px}
 .src{font-size:12px;font-weight:700;border-radius:6px;padding:1px 7px;background:var(--ink);color:var(--bg)}
+.kit{border:1px solid var(--line);border-radius:12px;padding:12px}.sws{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px}
+.sws button{width:34px;height:34px;min-height:34px;padding:0;border-radius:8px;border:2px solid var(--line)}.sws button[aria-pressed=true]{outline:3px solid var(--card);outline-offset:1px}
+.sws .none{width:auto;padding:0 10px;font-size:13px}.kitprev{display:inline-block;width:28px;height:36px;border-radius:6px;border:1px solid var(--line);vertical-align:middle;margin-right:8px}
 .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center;align-self:start}.acts>*{flex:0 0 auto}
 .bar{height:10px;border-radius:5px;background:var(--line);overflow:hidden}.bar i{display:block;height:100%;background:var(--pitch);width:0}
 .timeline{position:relative;height:46px;border-radius:8px;background:repeating-linear-gradient(90deg,var(--pitch2) 0 10%,var(--pitch) 10% 20%);overflow:hidden}
@@ -135,10 +138,10 @@ pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere}
       </div>
     </div>
     <div class="panel">
-      <h3>1 · Equipos</h3>
-      <p class="muted" id="calibHelp">El motor toma fotogramas reales del partido, detecta a los jugadores y agrupa los colores de las equipaciones. Asigna cada grupo a un equipo (los porteros suelen formar un grupo propio).</p>
-      <button class="p" id="calibBtn">Detectar equipaciones</button> <span class="muted small" id="calibState"></span>
-      <div class="clusters" id="clusters" style="margin-top:12px"></div>
+      <h3>1 · Equipos y color de camiseta</h3>
+      <p class="muted" id="calibHelp">Escribe los dos equipos y elige el color de su camiseta. Si es de dos colores (rayas o mitades), elige también el segundo. Los porteros y árbitros se ignoran.</p>
+      <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr))" id="teamForm"></div>
+      <div class="row" style="margin-top:12px;align-items:center"><button class="p" id="teamsSave" style="flex:0 0 auto">Guardar equipos</button><span class="muted small" id="teamsState" style="flex:1 1 200px"></span></div>
     </div>
     <div class="panel">
       <h3>2 · Jugadores a analizar</h3>
@@ -147,7 +150,7 @@ pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere}
       <datalist id="rosterList"></datalist>
       <div class="row">
         <div><label for="plName">Nombre</label><input id="plName" placeholder="Nombre del jugador" list="rosterList" autocomplete="off"></div>
-        <div><label for="plTeam">Equipo</label><select id="plTeam"></select></div>
+        <div><label for="plTeam">Equipo (color de camiseta)</label><select id="plTeam"></select></div>
         <div style="flex:0 1 110px"><label for="plDorsal">Dorsal</label><input id="plDorsal" inputmode="numeric" maxlength="2"></div>
         <div style="flex:0 1 120px"><label for="plIn">Entra (min)</label><input id="plIn" inputmode="decimal" placeholder="titular"></div>
         <div style="flex:0 1 120px"><label for="plOut">Sale (min)</label><input id="plOut" inputmode="decimal" placeholder="final"></div>

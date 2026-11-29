@@ -612,7 +612,7 @@ async function processJob(job) {
   job.times = job.times || {}; job.coverage = null;
   // --- Pasada A: análisis completo (o reanudación) ---
   if (!A.done) {
-    const teams = (A.teams || job.teams).map(t => ({ idx: t.idx, lab: t.lab }));
+    const teams = (A.teams || job.teams).map(t => ({ idx: t.idx, lab: t.lab, manual: !!t.manual }));
     const targets = players.map(p => ({ dorsal: p.dorsal, team: +p.team }));
     const cfg = { mode: A.mode || job.mode, teams, targets, budgetMin: job.budgetMin, analysisShare: 0.8 };
     if (A.tracker && A.tDone > (meta.t0 || 0)) cfg.resume = { tracker: A.tracker, t: A.tDone, si: A.si };
@@ -814,22 +814,66 @@ async function importRoster(file) {
   await renderRoster(); toast(n + ' jugador(es) importados a la plantilla');
 }
 /* ================= Configuración de partido ================= */
+/* ================= Equipos y colores introducidos a mano ================= */
+const KIT = [['Blanco', '#f2f2f2'], ['Negro', '#1e1e1e'], ['Gris', '#8a8f96'], ['Rojo', '#c8102e'], ['Granate', '#6e1f2e'], ['Naranja', '#f47a20'], ['Amarillo', '#f5d000'], ['Verde', '#1e8c45'], ['Verde claro', '#7bc043'], ['Celeste', '#6cace4'], ['Azul', '#1e5aa8'], ['Azul marino', '#1b2a4a'], ['Morado', '#5b2a86'], ['Rosa', '#e87ba8']];
+function hexRgb(h) { h = h.replace('#', ''); return [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16)); }
+function rgbLab(r, g, b) {
+  const f = c => { c /= 255; return c > 0.04045 ? Math.pow((c + 0.055) / 1.055, 2.4) : c / 12.92; }; r = f(r); g = f(g); b = f(b);
+  let x = (r * 0.4124 + g * 0.3576 + b * 0.1805) / 0.95047, y = r * 0.2126 + g * 0.7152 + b * 0.0722, z = (r * 0.0193 + g * 0.1192 + b * 0.9505) / 1.08883;
+  const h = t => t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116; x = h(x); y = h(y); z = h(z); return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+}
+// Color de referencia de la camiseta: con dos colores se usa la mezcla (lo que se ve de media en el torso a distancia)
+function kitLab(c1, c2) {
+  const a = hexRgb(c1); const b = c2 ? hexRgb(c2) : a; const [L, A, B] = rgbLab((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2);
+  // En vídeo comprimido y a distancia las camisetas se ven menos saturadas y con menos contraste de luz que su color nominal:
+  // se ajusta la referencia a cómo suele verse (medido con vídeo real de retransmisión).
+  return [22 + 0.6 * L, 0.55 * A, 0.55 * B].map(v => Math.round(v * 10) / 10);
+}
+function kitCss(t) { return t.c2 ? `linear-gradient(90deg,${t.c1} 0 50%,${t.c2} 50% 100%)` : (t.c1 || labToCss(t.lab)); }
+function colorName(h) { const k = KIT.find(x => x[1] === h); return k ? k[0] : h; }
+function renderTeamForm() {
+  const job = S.cfgJob; const sug = suggestTeams(job); const T = [0, 1].map(i => (job.teams || [])[i] || { name: sug[i] || '', c1: null, c2: null });
+  S.kitDraft = T.map(t => ({ name: t.name, c1: t.c1 || null, c2: t.c2 || null }));
+  const sw = (i, which) => KIT.map(([n, h]) => `<button type="button" data-t="${i}" data-w="${which}" data-c="${h}" title="${n}" aria-label="${n}" aria-pressed="${S.kitDraft[i][which] === h}" style="background:${h}"></button>`).join('')
+    + `<label class="small" style="display:inline-flex;align-items:center;gap:6px;margin:0 0 0 4px">Otro <input type="color" data-t="${i}" data-w="${which}" value="${S.kitDraft[i][which] && !KIT.some(k => k[1] === S.kitDraft[i][which]) ? S.kitDraft[i][which] : '#888888'}" style="width:40px;min-height:34px;padding:0"></label>`
+    + (which === 'c2' ? `<button type="button" class="none" data-t="${i}" data-w="c2" data-c="" aria-pressed="${!S.kitDraft[i].c2}">Un solo color</button>` : '');
+  $('#teamForm').innerHTML = [0, 1].map(i => `<div class="kit"><label for="tn${i}">${i ? 'Equipo 2' : 'Equipo 1'}</label><input id="tn${i}" value="${esc(S.kitDraft[i].name)}" placeholder="Nombre del equipo">
+    <div class="small muted" style="margin-top:10px"><span class="kitprev" id="kp${i}"></span><span id="kn${i}"></span></div>
+    <div class="small" style="margin-top:8px">Color principal de la camiseta</div><div class="sws">${sw(i, 'c1')}</div>
+    <div class="small">Segundo color (rayas, mitades…)</div><div class="sws">${sw(i, 'c2')}</div></div>`).join('');
+  const upd = () => { for (const i of [0, 1]) { const d = S.kitDraft[i]; $('#kp' + i).style.background = d.c1 ? kitCss(d) : 'transparent'; $('#kn' + i).textContent = d.c1 ? colorName(d.c1) + (d.c2 ? ' y ' + colorName(d.c2) : '') : 'Elige el color'; } for (const b of $$('#teamForm .sws button')) b.setAttribute('aria-pressed', String((S.kitDraft[+b.dataset.t][b.dataset.w] || '') === b.dataset.c)); };
+  $('#teamForm').onclick = e => { const b = e.target.closest('.sws button'); if (!b) return; S.kitDraft[+b.dataset.t][b.dataset.w] = b.dataset.c || null; upd(); };
+  $('#teamForm').oninput = e => { const c = e.target.closest('input[type=color]'); if (c) { S.kitDraft[+c.dataset.t][c.dataset.w] = c.value; upd(); } };
+  upd(); $('#teamsState').textContent = job.teams && job.teams.length ? 'Equipos guardados.' : '';
+}
+async function saveTeams() {
+  const job = S.cfgJob; const d = S.kitDraft.map((t, i) => ({ name: $('#tn' + i).value.trim(), c1: t.c1, c2: t.c2 }));
+  if (d.some(t => !t.name || !t.c1)) { toast('Pon el nombre y el color de camiseta de los dos equipos'); return; }
+  const teams = d.map((t, i) => ({ idx: i, name: t.name, c1: t.c1, c2: t.c2, lab: kitLab(t.c1, t.c2), manual: true }));
+  if (dl(teams[0].lab, teams[1].lab) < 20) { const ok = await modal('Colores muy parecidos', 'Los dos equipos tienen colores casi iguales: el sistema podría confundirlos. ¿Guardar igualmente?', [{ label: 'Cambiar colores', v: false }, { label: 'Guardar', v: true, cls: 'p' }]); if (!ok) return; }
+  const A = await loadAnalysis(job.fp); const colorsChanged = !job.teams || job.teams.some((t, i) => t.c1 !== teams[i].c1 || t.c2 !== teams[i].c2);
+  if (A && colorsChanged) {
+    const ok = await modal('Volver a analizar con estos colores', 'Este partido ya tiene un análisis guardado hecho con otros colores. Para usar los nuevos hay que analizarlo de nuevo (los clips ya exportados no se borran).', [{ label: 'Cancelar', v: false }, { label: 'Analizar de nuevo', v: true, cls: 'p' }]);
+    if (!ok) return; await DB.del('analysis', job.fp); await DB.delRange('blocks', job.fp + '|'); S.analysis.delete(job.fp);
+  } else if (A) { A.teams = teams; await persistMeta(A); }
+  job.teams = teams; await saveJob(job); renderTeamsFromJob(); $('#teamsState').textContent = 'Equipos guardados.'; toast('Equipos guardados'); updateEstimate();
+}
 async function openConfig(job) {
   S.cfgJob = job; show('config'); renderRoster(); $('#v-config').classList.remove('hide'); for (const s of $$('main>section')) if (s.id !== 'v-config') s.classList.add('hide');
   $('#cfgTitle').textContent = 'Configurar · ' + job.fileName; $('#cfgName').value = job.matchName || ''; $('#cfgDate').value = job.date || ''; $('#cfgMode').value = job.mode; $('#cfgBudget').value = job.budgetMin;
-  $('#clusters').innerHTML = ''; $('#calibState').textContent = ''; renderPlayers();
+  renderTeamForm(); renderTeamsFromJob(); renderPlayers();
   $('#cfgMeta').textContent = 'Leyendo el vídeo…';
   try {
     const meta = await ensureProbe(job);
     $('#cfgMeta').textContent = `${fmtT(meta.duration)} · ${meta.width}×${meta.height} · ${meta.fps.toFixed(2)} fps · ${meta.codec} · fotograma clave cada ${meta.gop.toFixed(1)} s · ${meta.hasAudio ? 'con audio (' + (meta.audio && meta.audio.codec) + ')' : 'sin audio'} · ${(meta.sizeBytes / 1073741824).toFixed(2)} GB`;
     const A = await loadAnalysis(job.fp);
-    if (A && A.teams) { job.teams = A.teams; $('#calibHelp').textContent = 'Este partido ya se analizó en este navegador: se reutilizan sus equipos y toda la información disponible.'; $('#calibBtn').classList.add('hide'); renderTeamsFromJob(); updateEstimate(); }
-    else { $('#calibBtn').classList.remove('hide'); if (job.teams && job.teams.length) { renderTeamsFromJob(); updateEstimate(); } }
+    if (A && A.teams && A.teams.every(t => t.manual)) { job.teams = A.teams; await saveJob(job); renderTeamForm(); renderTeamsFromJob(); $('#teamsState').textContent = 'Partido ya analizado en este navegador: se reutiliza su análisis.'; updateEstimate(); }
+    else if (job.teams && job.teams.length) { renderTeamsFromJob(); updateEstimate(); }
   } catch (e) { $('#cfgMeta').textContent = 'No se puede leer este vídeo: ' + e.message; }
 }
 function renderTeamsFromJob() {
-  const job = S.cfgJob; $('#clusters').innerHTML = (job.teams || []).map(t => `<div class="cl sel"><span class="sw" style="background:${labToCss(t.lab)}"></span> <b>${esc(t.name)}</b></div>`).join('');
-  $('#plTeam').innerHTML = (job.teams || []).map(t => `<option value="${t.idx}">${esc(t.name)}</option>`).join('');
+  const job = S.cfgJob;
+  $('#plTeam').innerHTML = (job.teams || []).map(t => `<option value="${t.idx}">${esc(t.name + ' · ' + (t.c1 ? colorName(t.c1) + (t.c2 ? ' y ' + colorName(t.c2) : '') : 'color'))}</option>`).join('') || '<option value="">Guarda antes los equipos</option>';
 }
 function labToCss(lab) {
   if (!lab) return '#888'; let [L, a, b] = lab; let y = (L + 16) / 116, x = a / 500 + y, z = y - b / 200;
@@ -864,47 +908,8 @@ function suggestTeams(job) {
   const cap = arr => arr.map(x => x.length <= 3 && PRE.includes(x) ? x.toUpperCase() : x[0].toUpperCase() + x.slice(1)).join(' ');
   return [cap(w.slice(0, cut)), cap(w.slice(cut))];
 }
-async function calibrate() {
-  const job = S.cfgJob; const meta = await ensureProbe(job);
-  $('#calibBtn').disabled = true; $('#calibState').textContent = 'Preparando la detección…'; S.calibBusy = true;
-  const watchdog = setTimeout(() => { if (S.calibBusy) $('#calibState').textContent += ' (está tardando más de lo normal; si no avanza en 1 minuto, recarga la página y vuelve a pulsar «Detectar equipaciones»)'; }, 90000);
-  try {
-    { const r = await wCall({ cmd: 'init', reqId: uid(), models: ['nano'], cpuOnly: true }, 'init'); S.engineReport = r.report; }
-    const d = meta.duration, t0 = meta.t0 || 0; const times = [0.08, 0.2, 0.33, 0.45, 0.58, 0.7, 0.82, 0.92].map(x => t0 + x * (d - t0));
-    const r = await wCall({ cmd: 'frames', reqId: uid(), times, withDetect: true, maxW: 960 }, 'frames');
-    $('#calibState').textContent = 'Agrupando colores de camisetas…';
-    const pts = []; for (const f of r.frames) for (const p of f.players) pts.push({ lab: p.lab, box: p.box, f });
-    if (pts.length < 8) throw new Error('Se detectaron muy pocos jugadores en los fotogramas de muestra (' + pts.length + ').');
-    // Más grupos que equipos para que porteros, árbitros y fondos no absorban a un equipo; después se fusionan los casi iguales
-    const { C, as } = kmeans(pts, Math.min(8, Math.max(3, Math.round(pts.length / 10))));
-    const groups = C.map((c, i) => ({ i, lab: c, members: pts.filter((_, j) => as[j] === i) })).filter(g => g.members.length >= 2).sort((a, b) => b.members.length - a.members.length);
-    S.calib = { groups, frames: r.frames };
-    // Dos equipos de campo: el grupo más numeroso y el siguiente con un color claramente distinto.
-    // El resto (porteros, árbitros, público) se ignora; los grupos casi iguales a un equipo se le suman.
-    const g1 = groups[0], g2 = groups.slice(1).find(g => dl(g.lab, g1.lab) > 25);
-    if (!g2) throw new Error('Solo se distingue un color de camiseta. Prueba con otro tramo del partido o revisa que se vean ambos equipos.');
-    for (const g of groups) { if (g === g1 || g === g2) continue; const d1 = dl(g.lab, g1.lab), d2 = dl(g.lab, g2.lab); if (Math.min(d1, d2) < 18) (d1 < d2 ? g1 : g2).members.push(...g.members); }
-    const sug = suggestTeams(job); const pair = [g1, g2]; let names = [sug[0] || '', sug[1] || ''];
-    const render = () => {
-      $('#clusters').innerHTML = pair.map((g, gi) => `<div class="cl sel"><span class="sw" style="background:${labToCss(g.lab)}"></span> <b>Camiseta ${gi + 1}</b> <span class="muted small">${g.members.length} detecciones</span>
-        <div class="crops" id="cr${gi}"></div><label for="gn${gi}">Equipo</label><input id="gn${gi}" value="${esc(names[gi])}" placeholder="Nombre del equipo"></div>`).join('') +
-        `<div><button id="teamsSwap">Intercambiar nombres</button> <button class="p" id="teamsOk">Confirmar equipos</button>
-        <p class="muted small">${sug.length ? 'Nombres propuestos a partir del enlace o del nombre del partido: comprueba que cada uno está en su color.' : 'Escribe el nombre de cada equipo.'} Porteros y árbitros se ignoran automáticamente.</p></div>`;
-      pair.forEach((g, gi) => { const box = $('#cr' + gi); for (const m of g.members.slice(0, 8)) { const c = document.createElement('canvas'); c.width = 40; c.height = 72; const k = m.f.k; const [x, y, w, h] = m.box; c.getContext('2d').drawImage(m.f.bitmap, x / k, y / k, w / k, h / k, 0, 0, 40, 72); box.appendChild(c); } });
-      $('#teamsSwap').onclick = () => { names = [$('#gn1').value, $('#gn0').value]; render(); };
-      $('#teamsOk').onclick = () => {
-        const n0 = $('#gn0').value.trim(), n1 = $('#gn1').value.trim(); if (!n0 || !n1) { toast('Pon el nombre de los dos equipos'); return; }
-        job.teams = pair.map((g, i) => ({ idx: i, name: i ? n1 : n0, lab: g.lab.map(v => Math.round(v * 10) / 10) }));
-        saveJob(job); renderTeamsFromJob(); updateEstimate(); toast('Equipos confirmados');
-      };
-    };
-    render();
-    $('#calibState').textContent = pts.length + ' jugadores detectados en ' + r.frames.length + ' fotogramas reales.';
-  } catch (e) { $('#calibState').textContent = 'Error: ' + e.message; }
-  S.calibBusy = false; clearTimeout(watchdog); $('#calibBtn').disabled = false;
-}
 function renderPlayers() {
-  const job = S.cfgJob; const tn = i => ((job.teams || []).find(t => t.idx === +i) || {}).name || '—';
+  const job = S.cfgJob; const tn = i => { const t = (job.teams || []).find(t => t.idx === +i); return t ? t.name + (t.c1 ? ' · ' + colorName(t.c1) + (t.c2 ? ' y ' + colorName(t.c2) : '') : '') : '—'; };
   $('#plList').innerHTML = job.players.map(p => `<tr><td>${esc(p.name)}</td><td>${esc(tn(p.team))}</td><td>${esc(p.dorsal)}</td><td>${esc(p.position || '—')}</td><td>${p.tIn != null || p.tOut != null ? esc((p.tIn != null ? 'min ' + Math.round(p.tIn / 60) : 'inicio') + ' → ' + (p.tOut != null ? 'min ' + Math.round(p.tOut / 60) : 'final')) : 'Todo el partido'}</td><td><button class="d" data-rm="${p.id}">Quitar</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted">Añade al menos un jugador.</td></tr>';
   $('#cfgQueue').disabled = !(job.players.length && job.teams && job.teams.length);
 }
@@ -1625,7 +1630,7 @@ function bind() {
   $('#liveCancel').onclick = async () => { const ok = await modal('Cancelar análisis', 'El progreso guardado se conserva y podrás reanudarlo más tarde.', [{ label: 'Seguir analizando', v: false }, { label: 'Cancelar', v: true, cls: 'd' }]); if (ok) { S.pauseQ = true; worker().postMessage({ cmd: 'cancel' }); } };
   $('#cfgBack').onclick = () => show('queue');
   for (const id of ['cfgName', 'cfgDate', 'cfgMode', 'cfgBudget']) $('#' + id).onchange = () => { const j = S.cfgJob; j.matchName = $('#cfgName').value; j.date = $('#cfgDate').value; j.mode = $('#cfgMode').value; j.budgetMin = Math.max(5, +$('#cfgBudget').value || 20); saveJob(j); if (id === 'cfgMode' && j.teams.length) updateEstimate(); };
-  $('#calibBtn').onclick = calibrate;
+  $('#teamsSave').onclick = saveTeams;
   $('#rosterBtn').onclick = () => $('#rosterIn').click();
   $('#rosterIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) importRoster(f); };
   $('#plName').oninput = () => { const r = (S.roster || []).find(p => p.name.toLowerCase() === $('#plName').value.trim().toLowerCase()); if (r) { if (r.dorsal) $('#plDorsal').value = r.dorsal; if (r.position) $('#plPos').value = r.position; } };
@@ -1711,6 +1716,6 @@ function bind() {
   // Precarga en segundo plano del modelo de detección para que esté listo al configurar el primer partido
   setTimeout(() => { if (!S.running) wCall({ cmd: 'init', reqId: uid(), models: ['nano'], cpuOnly: true }, 'init').then(r => { S.engineReport = r.report; }).catch(() => {}); }, 1200);
   if (S.jobs.some(j => j.status === 'needs-file')) toast('Hay trabajos interrumpidos: vuelve a seleccionar sus vídeos para continuar desde el último punto guardado.', 7000);
-  window.__app = { suggestTeams, buildReelCopy, zipPlayer, buildReel, addEditLists, enhanceClip, dlStart, probeRemoteMeta, ocrDebug: (d, w, h) => ocrCore(d, w, h, true), recomputePlayer, S, wCall, ensureProbe, kmeans, loadAnalysis, link, detectEvents, exportClip, qc, runQueue, processJob, fingerprint, saveJob, makeZip, isolateDigits };
+  window.__app = { kitLab, suggestTeams, buildReelCopy, zipPlayer, buildReel, addEditLists, enhanceClip, dlStart, probeRemoteMeta, ocrDebug: (d, w, h) => ocrCore(d, w, h, true), recomputePlayer, S, wCall, ensureProbe, kmeans, loadAnalysis, link, detectEvents, exportClip, qc, runQueue, processJob, fingerprint, saveJob, makeZip, isolateDigits };
 })();
 }

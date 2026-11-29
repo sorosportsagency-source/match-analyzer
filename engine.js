@@ -610,7 +610,16 @@ async function analyze(cfg) {
       if (p[3] < 12) continue;
       const ft = torsoFeature(img, wc.WW, wc.WH, p, kk);
       let team = -1;
-      if (ft.lab && teams.length) { let bd = 1e9; for (const tm of teams) { const d = Math.hypot(ft.lab[0] - tm.lab[0], 1.4 * (ft.lab[1] - tm.lab[1]), 1.4 * (ft.lab[2] - tm.lab[2])); if (d < bd) { bd = d; team = tm.idx; } } if (bd > 38) team = -1; }
+      if (ft.lab && teams.length) {
+        // Colores introducidos a mano: se asigna el equipo más parecido si está razonablemente cerca y claramente más cerca que el otro.
+        // La referencia se adapta a cómo se ve realmente la camiseta en este vídeo (luz, sombra), partiendo siempre del color indicado.
+        const ds = teams.map(tm => { const c = tm.eff || tm.lab; return Math.hypot(ft.lab[0] - c[0], 1.4 * (ft.lab[1] - c[1]), 1.4 * (ft.lab[2] - c[2])); });
+        let bi = 0; for (let k = 1; k < ds.length; k++) if (ds[k] < ds[bi]) bi = k;
+        const second = Math.min(...ds.filter((_, k) => k !== bi)); const manual = teams[bi].manual;
+        if (manual ? (ds[bi] < 75 && second - ds[bi] >= 6) : ds[bi] <= 38) team = teams[bi].idx;
+        if (manual && team >= 0 && second - ds[bi] >= 15 && ds[bi] < 55) { const tm = teams[bi]; tm.acc = tm.acc || [0, 0, 0]; tm.n = (tm.n || 0) + 1; for (let k = 0; k < 3; k++) tm.acc[k] += ft.lab[k];
+          if (tm.n >= 30 && tm.n % 10 === 0) tm.eff = tm.lab.map((v, k) => 0.5 * v + 0.5 * tm.acc[k] / tm.n); }
+      }
       dets.push({ x: p[0], y: p[1], w: p[2], h: p[3], s: p[4], cx: p[0] + p[2] / 2, cy: p[1] + p[3] / 2, team, hist: ft.n > 6 ? ft.hist : null, lab: ft.lab });
     }
     timing.feat += performance.now() - t1;
